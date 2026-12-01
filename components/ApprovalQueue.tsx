@@ -176,8 +176,8 @@ export default function ApprovalQueue() {
       fetchQueue();
       runSlaCheck();
       
-      const queueInterval = setInterval(() => fetchQueue(true), 30000); // 30s refresh
-      const slaInterval = setInterval(runSlaCheck, 300000); // 5m SLA check
+      const queueInterval = setInterval(() => { if (!document.hidden) void fetchQueue(true); }, 30000); // 30s refresh
+      const slaInterval = setInterval(() => { if (!document.hidden) void runSlaCheck(); }, 300000); // 5m SLA check
       
       return () => {
         clearInterval(queueInterval);

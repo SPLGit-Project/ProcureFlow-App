@@ -391,7 +391,7 @@ const SupplierStockDirectory: React.FC = () => {
   const { items, suppliers, stockSnapshots, mappings, stockPos: pos, isStockReady, userSites, attributeOptions, reloadData, isLoadingData } = useApp();
 
   useEffect(() => {
-    reloadData();
+    reloadData(true);
   }, [reloadData]);
 
   const displaySuppliers = useMemo(() => dedupeSuppliersForDisplay(suppliers), [suppliers]);

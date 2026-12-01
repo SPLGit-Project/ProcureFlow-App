@@ -143,7 +143,7 @@ const POCreate = () => {
   );
   
   useEffect(() => {
-      reloadData();
+      reloadData(true);
   }, [reloadData]);
 
   const { isSubmitting, guardedSubmit } = useSubmitGuard();

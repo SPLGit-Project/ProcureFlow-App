@@ -255,6 +255,9 @@ const Settings = () => {
   useSetPageMeta({ disableBodyScroll: true });
 
   const uiRevamp = featureFlags?.uiRevampEnabled ?? false;
+  const autoDrainedQueueIdsRef = React.useRef<Set<string>>(new Set());
+  const refreshEmailQueueRef = React.useRef(refreshEmailIngestionQueue);
+  refreshEmailQueueRef.current = refreshEmailIngestionQueue;
   const visibleSuppliers = React.useMemo(
     () => dedupeSuppliersForDisplay(suppliers.filter(supplier => !isExcludedSupplierName(supplier.name))),
     [suppliers]
@@ -1656,23 +1659,32 @@ const Settings = () => {
       }
   };
 
-  // Auto-run the inbox drain the moment an admin opens the Mapping workbench, so
-  // emailed supplier files import + auto-map with no manual click. Guarded by
-  // the per-row claim so it is safe across tabs.
+  // Auto-run the inbox drain once per newly discovered supplier SOH PENDING attachment
+  // while on the Mapping tab; skip Concur/EOM/Tracking reports and avoid retrying failed/unclaimed rows in a loop.
   useEffect(() => {
-      if (activeTab !== 'MAPPING') return;
-      if (!hasPermission('manage_items')) return;
-      if (emailIngestionQueue.some(item => item.status === 'PENDING') && !isDrainingInbox) {
-          drainSupplierInbox();
+      if (activeTab !== 'MAPPING' || !hasPermission('manage_items') || isDrainingInbox) return;
+      const actionablePending = emailIngestionQueue.filter(item => {
+          if (item.status !== 'PENDING' || autoDrainedQueueIdsRef.current.has(item.id)) return false;
+          const combined = `${item.attachmentName || ''} ${item.subject || ''}`.toLowerCase();
+          return !combined.includes('concur') && !combined.includes('purchase request') && !combined.includes('eom') && !combined.includes('tracking');
+      });
+      if (actionablePending.length > 0) {
+          actionablePending.forEach(item => autoDrainedQueueIdsRef.current.add(item.id));
+          void drainSupplierInbox();
       }
+  }, [activeTab, emailIngestionQueue, isDrainingInbox]);
 
-      // Automatically refresh the email ingestion queue every 30 seconds while on the Mapping tab
+  // Refresh the email ingestion queue every 60 seconds while the Mapping tab is active and visible
+  useEffect(() => {
+      if (activeTab !== 'MAPPING' || !hasPermission('manage_items')) return;
       const pollInterval = setInterval(() => {
-          refreshEmailIngestionQueue();
-      }, 30000);
+          if (!document.hidden) {
+              void refreshEmailQueueRef.current();
+          }
+      }, 60000);
 
       return () => clearInterval(pollInterval);
-  }, [activeTab, emailIngestionQueue, isDrainingInbox]);
+  }, [activeTab]);
 
   // Create a brand-new master item from the manual-map modal and immediately
   // map the current supplier item to it — so an admin who spots a missing item

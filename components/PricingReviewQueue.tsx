@@ -38,7 +38,7 @@ export default function PricingReviewQueue() {
 
   useEffect(() => {
     fetchRequests();
-    const interval = setInterval(() => fetchRequests(true), 60000);
+    const interval = setInterval(() => { if (!document.hidden) void fetchRequests(true); }, 60000);
     return () => clearInterval(interval);
   }, []);
 

@@ -850,6 +850,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
 
   // Data Loading
   const lastFetchTime = React.useRef<number>(0);
+  const inFlightReloadRef = React.useRef<Promise<void> | null>(null);
   const deliverySubmitLocksRef = React.useRef<Set<string>>(new Set());
   const reloadData = useCallback(async (silent: boolean = false, force: boolean = false) => {
 
@@ -871,111 +872,141 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
             return;
         }
 
-        // Helper for resilience
-        async function safeFetch<T>(promise: Promise<T>, fallback: T, label: string): Promise<T> {
-            try {
-                return await promise;
-            } catch (e) {
-                console.warn(`Failed to load ${label}:`, e);
-                return fallback;
-            }
+        if (!force && inFlightReloadRef.current) {
+            return inFlightReloadRef.current;
         }
 
-        if (!silent && !currentUser) setIsLoadingData(true);
-        try {
-            // Parallel fetch with individual error handling
-            const [
-                fetchedRoles,
-                fetchedUsers,
-                fetchedSites,
-                fetchedSuppliers,
-                fetchedItems,
-                fetchedCatalog,
-                fetchedSnapshots,
-                fetchedPos,
-                fetchedSteps,
-                fetchedNotifs,
-                fetchedMappings,
-                fetchedAvailability,
-                fetchedTeamsUrl,
-                fetchedInboundEmail,
-                fetchedBranding,
-                fetchedOptions,
-                fetchedFeatureFlags,
-                fetchedMarginThresholds,
-                fetchedEmailQueue,
-                fetchedStockPos
-            ] = await Promise.all([
-                safeFetch(db.getRoles(), [], 'roles'),
-                safeFetch(db.getUsers(), [], 'users'),
-                safeFetch(db.getSites(), [], 'sites'),
-                safeFetch(db.getSuppliers(), [], 'suppliers'),
-                safeFetch(db.getItems(), [], 'items'),
-                safeFetch(db.getCatalog(), [], 'catalog'),
-                safeFetch(db.getStockSnapshots(), [], 'snapshots'),
-                safeFetch(db.getPOs(activeSiteIds), [], 'pos'), // Filter by multiple sites
-                safeFetch(db.getWorkflowSteps(), [], 'workflowSteps'),
-                safeFetch(db.getNotificationRules(), [], 'notifications'),
-                safeFetch(db.getMappings(), [], 'mappings'),
-                safeFetch(db.getProductAvailability(), [], 'availability'),
-                safeFetch(db.getTeamsConfig(), '', 'teamsConfig'),
-                safeFetch(db.getInboundEmailConfig(), 'reports@procureflow.com', 'inboundEmailConfig'),
-                safeFetch(db.getBranding(), null, 'branding'),
-                safeFetch(db.getAttributeOptions(), [], 'attributeOptions'),
-                safeFetch(db.getFeatureFlags(), DEFAULT_FEATURE_FLAGS, 'featureFlags'),
-                safeFetch(db.getMarginThresholds(), DEFAULT_MARGIN_THRESHOLDS, 'marginThresholds'),
-                safeFetch(db.getEmailIngestionQueue(), [], 'emailQueue'),
-                safeFetch(db.getStockAllocations(), null, 'supplier-wide allocations')
-            ]);
-
-            let finalRoles = fetchedRoles;
-            if (import.meta.env.DEV) {
-                const testUserJson = localStorage.getItem('pf_test_user');
-                if (testUserJson) {
-                    try {
-                        const raw = JSON.parse(testUserJson) as User & { permissions?: PermissionId[] };
-                        if (raw.permissions && raw.role) {
-                            const syntheticRole = {
-                                id: raw.role,
-                                name: 'Test Role',
-                                description: '',
-                                permissions: raw.permissions,
-                                isSystem: false
-                            };
-                            finalRoles = [syntheticRole, ...fetchedRoles.filter(r => r.id !== raw.role)];
-                        }
-                    } catch {}
+        const runReload = async () => {
+            // Helper for resilience
+            async function safeFetch<T>(promise: Promise<T>, fallback: T, label: string): Promise<T> {
+                try {
+                    return await promise;
+                } catch (e) {
+                    console.warn(`Failed to load ${label}:`, e);
+                    return fallback;
                 }
             }
-            setRoles(finalRoles);
-            setUsers(fetchedUsers);
-            setSites(fetchedSites);
-            setSuppliers(fetchedSuppliers);
-            setItems(fetchedItems);
-            setCatalog(fetchedCatalog);
-            setStockSnapshots(fetchedSnapshots);
-            setPos(fetchedPos);
-            setStockPos(fetchedStockPos || []);
-            setIsStockReady(fetchedStockPos !== null);
-            setWorkflowSteps(fetchedSteps);
-            setNotificationRules(fetchedNotifs);
-            setMappings(fetchedMappings.map(m => { const item = fetchedItems.find(i => i.id === m.productId); return { ...m, internalSku: item?.sku, productName: item?.name }; }));
-            setAvailability(fetchedAvailability);
-            setTeamsWebhookUrl(fetchedTeamsUrl);
-            setInboundEmailAddress(fetchedInboundEmail);
-            if (fetchedBranding) setBranding(normalizeBranding(fetchedBranding));
-            setAttributeOptions(fetchedOptions);
-            if (fetchedFeatureFlags) setFeatureFlags(fetchedFeatureFlags);
-            if (fetchedMarginThresholds) setMarginThresholds(fetchedMarginThresholds);
-            setEmailIngestionQueue(fetchedEmailQueue);
 
-            lastFetchTime.current = Date.now();
-        } catch (error) {
-            console.error("Failed to load data", error);
-        } finally {
-            if (!silent) setIsLoadingData(false);
-            refreshLinkedRequest(value => value + 1);
-        }
+            if (!silent && !currentUserRef.current) setIsLoadingData(true);
+            try {
+                const fetchedRoles = rolesRef.current.length > 0
+                    ? null
+                    : await safeFetch(db.getRoles(), [], 'roles');
+                const effectiveRoles = fetchedRoles ?? rolesRef.current;
+                const activeUser = currentUserRef.current;
+                const assignedRoleIds = activeUser
+                    ? (sessionRoleOverrideRef.current ? [activeUser.role] : getAssignedRoleIds(activeUser))
+                    : [];
+                const canViewIngestionQueue = Boolean(activeUser) && (
+                    isEffectiveAdminUser(activeUser) ||
+                    effectiveRoles.some(r =>
+                        assignedRoleIds.includes(r.id) &&
+                        (r.permissions.includes('manage_items') || r.permissions.includes('view_reports'))
+                    )
+                );
+
+                // Parallel fetch with individual error handling
+                const [
+                    latestRoles,
+                    fetchedUsers,
+                    fetchedSites,
+                    fetchedSuppliers,
+                    fetchedItems,
+                    fetchedCatalog,
+                    fetchedSnapshots,
+                    fetchedPos,
+                    fetchedSteps,
+                    fetchedNotifs,
+                    fetchedMappings,
+                    fetchedAvailability,
+                    fetchedTeamsUrl,
+                    fetchedInboundEmail,
+                    fetchedBranding,
+                    fetchedOptions,
+                    fetchedFeatureFlags,
+                    fetchedMarginThresholds,
+                    fetchedEmailQueue,
+                    fetchedStockPos
+                ] = await Promise.all([
+                    fetchedRoles ? Promise.resolve(fetchedRoles) : safeFetch(db.getRoles(), [], 'roles'),
+                    safeFetch(db.getUsers(), [], 'users'),
+                    safeFetch(db.getSites(), [], 'sites'),
+                    safeFetch(db.getSuppliers(), [], 'suppliers'),
+                    safeFetch(db.getItems(), [], 'items'),
+                    safeFetch(db.getCatalog(), [], 'catalog'),
+                    safeFetch(db.getStockSnapshots(), [], 'snapshots'),
+                    safeFetch(db.getPOs(activeSiteIds), [], 'pos'), // Filter by multiple sites
+                    safeFetch(db.getWorkflowSteps(), [], 'workflowSteps'),
+                    safeFetch(db.getNotificationRules(), [], 'notifications'),
+                    safeFetch(db.getMappings(), [], 'mappings'),
+                    safeFetch(db.getProductAvailability(), [], 'availability'),
+                    safeFetch(db.getTeamsConfig(), '', 'teamsConfig'),
+                    safeFetch(db.getInboundEmailConfig(), 'reports@procureflow.com', 'inboundEmailConfig'),
+                    safeFetch(db.getBranding(), null, 'branding'),
+                    safeFetch(db.getAttributeOptions(), [], 'attributeOptions'),
+                    safeFetch(db.getFeatureFlags(), DEFAULT_FEATURE_FLAGS, 'featureFlags'),
+                    safeFetch(db.getMarginThresholds(), DEFAULT_MARGIN_THRESHOLDS, 'marginThresholds'),
+                    canViewIngestionQueue ? safeFetch(db.getEmailIngestionQueue(), [], 'emailQueue') : Promise.resolve([] as EmailIngestionQueueItem[]),
+                    safeFetch(db.getStockAllocations(), null, 'supplier-wide allocations')
+                ]);
+
+                let finalRoles = latestRoles;
+                if (import.meta.env.DEV) {
+                    const testUserJson = localStorage.getItem('pf_test_user');
+                    if (testUserJson) {
+                        try {
+                            const raw = JSON.parse(testUserJson) as User & { permissions?: PermissionId[] };
+                            if (raw.permissions && raw.role) {
+                                const syntheticRole = {
+                                    id: raw.role,
+                                    name: 'Test Role',
+                                    description: '',
+                                    permissions: raw.permissions,
+                                    isSystem: false
+                                };
+                                finalRoles = [syntheticRole, ...latestRoles.filter(r => r.id !== raw.role)];
+                            }
+                        } catch {}
+                    }
+                }
+                setRoles(finalRoles);
+                setUsers(fetchedUsers);
+                setSites(fetchedSites);
+                setSuppliers(fetchedSuppliers);
+                setItems(fetchedItems);
+                setCatalog(fetchedCatalog);
+                setStockSnapshots(fetchedSnapshots);
+                setPos(fetchedPos);
+                setStockPos(fetchedStockPos || []);
+                setIsStockReady(fetchedStockPos !== null);
+                setWorkflowSteps(fetchedSteps);
+                setNotificationRules(fetchedNotifs);
+                setMappings(fetchedMappings.map(m => { const item = fetchedItems.find(i => i.id === m.productId); return { ...m, internalSku: item?.sku, productName: item?.name }; }));
+                setAvailability(fetchedAvailability);
+                setTeamsWebhookUrl(fetchedTeamsUrl);
+                setInboundEmailAddress(fetchedInboundEmail);
+                if (fetchedBranding) setBranding(normalizeBranding(fetchedBranding));
+                setAttributeOptions(fetchedOptions);
+                if (fetchedFeatureFlags) setFeatureFlags(fetchedFeatureFlags);
+                if (fetchedMarginThresholds) setMarginThresholds(fetchedMarginThresholds);
+                if (canViewIngestionQueue) setEmailIngestionQueue(fetchedEmailQueue);
+
+                lastFetchTime.current = Date.now();
+            } catch (error) {
+                console.error("Failed to load data", error);
+            } finally {
+                if (!silent) setIsLoadingData(false);
+                refreshLinkedRequest(value => value + 1);
+            }
+        };
+
+        const promise = runReload().finally(() => {
+            if (inFlightReloadRef.current === promise) {
+                inFlightReloadRef.current = null;
+            }
+        });
+        inFlightReloadRef.current = promise;
+        return promise;
     }, [activeSiteIds, qaMode, isAuthenticated, currentUser?.id, hydrateDevelopmentData]);
 
     // Trigger reload when active site changes
@@ -1536,7 +1567,8 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
             try {
                 isCheckingSessionRef.current = true;
                 const now = Date.now();
-                if (currentUser && (now - lastFetchTime.current < 5 * 60 * 1000)) {
+                const activeUser = currentUserRef.current;
+                if (activeUser && (now - lastFetchTime.current < 5 * 60 * 1000)) {
                     console.log("Auth: App focused/visible, data is fresh. Skipping checks.");
                     return;
                 }
@@ -1552,7 +1584,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
                          session.user.user_metadata?.custom_claims?.upn || 
                          ''
                      ).toLowerCase().trim();
-                     if (!currentUser || sessEmail !== currentUser.email.toLowerCase()) {
+                     if (!activeUser || sessEmail !== activeUser.email.toLowerCase()) {
                          await handleUserAuth(session, true); 
                      } else {
                          await handleUserAuth(session, true);
@@ -2534,7 +2566,9 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
         sendNotification('PO_CREATED', { poId: displayId, requesterId: po.requesterId, amount: po.totalAmount });
         logAction('PO_CREATED', { id: displayId, amount: po.totalAmount }, { requester: po.requesterName });
         siteApprovalIntegrationService.onRequisitionCreated({ ...po, displayId }, currentUser).catch(console.warn);
-        setPos(prev => [{ ...po, displayId }, ...prev]);
+        const createdPo = { ...po, displayId };
+        setPos(prev => [createdPo, ...prev]);
+        setStockPos(prev => [createdPo, ...prev]);
         return true;
     } catch (error) {
         console.error('Failed to create PO:', error);
