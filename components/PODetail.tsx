@@ -1,7 +1,8 @@
 import { useReservationClock } from '../hooks/useReservationClock.ts';
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useMatch } from 'react-router-dom';
+import { SiteRequestTrackingDetail } from './SiteRequestTracking.tsx';
 import { useApp } from '../context/AppContext.tsx';
 import { ArrowLeft, CheckCircle, XCircle, Truck, Link as LinkIcon, Link2, Package, Calendar, User, FileText, Info, DollarSign, AlertTriangle, AlertCircle, Shield, ShieldCheck, ShoppingCart, CheckCheck, Edit2, Save, Building, LucideIcon, Plus, Trash2, Search, X, MapPin, Clock3, Clock, Check, Loader2, RotateCcw } from 'lucide-react';
 import { DeliveryHeader, Item, POStatus, POLineItem } from '../types.ts';
@@ -53,6 +54,7 @@ interface PODetailEditDraft {
 
 const PODetail = () => {
   const { id } = useParams();
+  const isOrdinaryRequestDetails = Boolean(useMatch('/requests/:id'));
   const navigate = useNavigate();
   const { pos, allPos, focusLinkedRequest, linkedRequestLoading, isLoadingData, suppliers, items, sites, updatePOStatus, reReservePOStock, getEffectiveStock, getStockBreakdown, isStockReady, updatePendingPO, submitDraftPO, currentUser, hasPermission, addDelivery, linkConcurPO, linkConcurRequest, reloadData, deletePO, isUserAdmin, canApproveOrder, canReceiveOrder, canApproveAmount, updatePOLinesNeedByDate } = useApp();
   
@@ -487,7 +489,13 @@ const PODetail = () => {
     setEditableLines([]);
   }, [canEditRequest, editDraftKey, isEditing]);
 
-  if (!po) return <div className="p-8 text-primary dark:text-white">{isLoadingData || linkedRequestLoading ? 'Loading purchase request…' : 'PO Not Found'}</div>;
+  if (!po) {
+    if (isLoadingData || linkedRequestLoading) return <div className="p-8 text-primary dark:text-white">Loading purchase request…</div>;
+    if (isOrdinaryRequestDetails && id && currentUser && (
+      hasPermission('view_all_requests')
+    )) return <SiteRequestTrackingDetail userId={currentUser.id} requestId={id} />;
+    return <div className="p-8 text-primary dark:text-white">PO Not Found</div>;
+  }
 
   const linesInView = isEditing ? editableLines : po.lines;
 
