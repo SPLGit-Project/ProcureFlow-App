@@ -6,11 +6,6 @@ on:
       - main
     paths:
       - "supabase/functions/**"
-      - "supabase/migrations/**"
-      - "supabase/migration-history.json"
-      - "scripts/verify_supabase_migrations.mjs"
-      - "tests/deployment/**"
-      - ".github/workflows/deploy-supabase.yml"
   workflow_dispatch:
 
 permissions:
@@ -44,18 +39,6 @@ jobs:
         uses: supabase/setup-cli@v1
         with:
           version: 2.120.0
-
-      - name: Link Supabase project
-        run: |
-          test -n "$SUPABASE_ACCESS_TOKEN" || { echo "SUPABASE_ACCESS_TOKEN is missing"; exit 1; }
-          supabase link --project-ref "$SUPABASE_PROJECT_REF"
-
-      # Never repair remote history or replay archived SQL during deployment.
-      - name: Preview pending migrations
-        run: supabase db push --linked --dry-run --skip-vault
-
-      - name: Apply pending migrations
-        run: supabase db push --linked --skip-vault --yes
 
       - name: Set Azure AD service principal secrets on edge function
         env:

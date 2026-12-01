@@ -10,6 +10,12 @@ on:
     paths-ignore:
       - "**.md"
       - "docs/**"
+      - ".github/workflows/deploy-supabase.yml"
+      - ".github/workflows/procureflow-prod-db-only.yml"
+      - ".github/workflows/main_procureflow-app-spl.yml"
+      - "scripts/procureflow_site_tracking_db_release.mjs"
+      - "supabase/migrations/20261201000000_site_request_tracking_v1.sql"
+      - "tests/site-request-tracking.test.mjs"
   workflow_dispatch:
 
 concurrency:
