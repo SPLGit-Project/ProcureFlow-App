@@ -11,7 +11,7 @@ const files = () => new Map([[file, sql]]);
 
 test('the repository contains the complete unchanged production history', async () => {
   const result = await verifyRepository();
-  assert.equal(result.recorded, 99);
+  assert.equal(result.recorded, 106);
   assert.ok(result.pending >= 0);
 });
 test('new migrations may follow the reconciled history', () => {

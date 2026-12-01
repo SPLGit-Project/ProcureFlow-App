@@ -1,7 +1,7 @@
 {
   "projectRef": "yasosgkznoxamysutxfc",
-  "capturedAt": "2026-10-07",
-  "latestVersion": "20261006053009",
+  "capturedAt": "2026-12-01",
+  "latestVersion": "20261126093513",
   "migrations": [
     {
       "version": "20251218041132",
@@ -497,6 +497,41 @@
       "version": "20261006053009",
       "file": "20261006053009_feature_update_media_access.sql",
       "sha256": "85ad0066100e3e9916d18b384a74343c481acea84f71504d3ab21e3eac6b6d60"
+    },
+    {
+      "version": "20261030000000",
+      "file": "20261030000000_site_approval_workflows_v2.sql",
+      "sha256": "7c0583461fb514ec494863c9633a55a243478de1f1f15da47240f4872b5b6a2a"
+    },
+    {
+      "version": "20261104000000",
+      "file": "20261104000000_create_site_manager_role.sql",
+      "sha256": "89e24a7c5bf59a063fd632d284af201f79bfae649f22fa6f445285f135e7ce99"
+    },
+    {
+      "version": "20261104010000",
+      "file": "20261104010000_assign_mack_albury_and_teegan_reporting.sql",
+      "sha256": "7adaf792c9c7cd0571b59cce3b9e8d96a9f15581c3ac1737cb91dd7a4e1e4428"
+    },
+    {
+      "version": "20261105000000",
+      "file": "20261105000000_fix_po_requests_approval_rls.sql",
+      "sha256": "8d21e464f4085fac0dbfab5beeda0bc5dd6837c3836db9c9d606aefeeab7cf13"
+    },
+    {
+      "version": "20261125000000",
+      "file": "20261125000000_strict_site_approver_and_coo_rls.sql",
+      "sha256": "c8cf5e070ea35157126dfdc2d5e6a0eb6b28e51ae23a9b9f40b61136220ba06d"
+    },
+    {
+      "version": "20261126001351",
+      "file": "20261126001351_20261126000000_teams_bot_installations.sql",
+      "sha256": "41d6d1f45ea450bd8943f20f3da549d53693872ca85d82fcdb5b3907fd628294"
+    },
+    {
+      "version": "20261126093513",
+      "file": "20261126093513_sydney_teams_dispatch_claims.sql",
+      "sha256": "ed3b7f0745018765bdfdeeaa62a9ca00362e1ed7123e5e5cfba2a5b857020097"
     }
   ]
 }
