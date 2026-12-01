@@ -29,6 +29,7 @@ import { ToastContainer, useToast } from './ToastNotification';
 import { formatCurrency } from '../utils/taxCalculations.ts';
 import CustomerCategoryBadge from './CustomerCategoryBadge.tsx';
 import ExcelColumnFilter, { SortDirection } from './ExcelColumnFilter.tsx';
+import { SiteRequestTracking } from './SiteRequestTracking.tsx';
 
 const getPONeedByDate = (po: PORequest): { dateStr: string | null; isOverdue: boolean } => {
   const unfulfilledWithNeedBy = po.lines.find(l => (l.quantityReceived || 0) < l.quantityOrdered && l.needByDate);
@@ -57,7 +58,9 @@ const statusLabel = (status: POStatus) => {
 };
 
 const POList = ({ filter = 'ALL' }: { filter?: BaseFilter }) => {
-  const { pos, hasPermission, currentUser, reloadData, updatePOsNeedByDate } = useApp();
+  const { pos, activeSiteIds, hasPermission, currentUser, reloadData, updatePOsNeedByDate } = useApp();
+  const visibleRequestIds = useMemo(() => new Set(pos.map(po => po.id)), [pos]);
+  const canTrackSiteRequests = hasPermission('view_all_requests');
   const isAdmin = currentUser?.role === 'ADMIN' || currentUser?.roleIds?.includes('ADMIN');
   useSetPageMeta({ disableBodyScroll: true });
   const location = useLocation();
@@ -637,6 +640,10 @@ const POList = ({ filter = 'ALL' }: { filter?: BaseFilter }) => {
           </Link>
         )}
       </div>
+
+      {filter === 'ALL' && currentUser && canTrackSiteRequests && (
+        <SiteRequestTracking userId={currentUser.id} siteIds={activeSiteIds} visibleRequestIds={visibleRequestIds} query={searchTerm} />
+      )}
 
       <div className="bg-surface rounded-2xl elevation-1 border border-default overflow-hidden flex flex-col flex-1 min-h-0">
         <div className="p-4 border-b border-gray-200 dark:border-gray-800 space-y-3">
