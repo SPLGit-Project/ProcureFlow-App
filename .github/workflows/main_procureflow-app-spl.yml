@@ -16,6 +16,8 @@ on:
       - "scripts/procureflow_site_tracking_db_release.mjs"
       - "supabase/migrations/20261201000000_site_request_tracking_v1.sql"
       - "tests/site-request-tracking.test.mjs"
+      - ".github/workflows/procureflow-db-release-checks.yml"
+      - "tests/procureflow-db-release-guards.test.mjs"
   workflow_dispatch:
 
 concurrency:

@@ -16,12 +16,13 @@ on:
         required: true
         type: string
       preview_run_id:
-        description: For apply, ID of the independent successful reviewed preview run
+        description: For apply, ID of the separate successful preview with recorded owner approval
         required: false
         type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: procureflow-prod-db-only
@@ -29,7 +30,7 @@ concurrency:
 
 jobs:
   preview:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'SPLGit-Project/ProcureFlow-App' && github.ref == 'refs/heads/main' && github.ref_protected && github.sha == inputs.reviewed_sha && inputs.phase == 'preview'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'SPLGit-Project/ProcureFlow-App' && github.ref == 'refs/heads/main' && github.ref_protected && github.actor_id == '175673206' && github.sha == inputs.reviewed_sha && inputs.phase == 'preview'
     runs-on: ubuntu-latest
     timeout-minutes: 7
     environment: ProcureFlow-PROD-DB-Only
@@ -48,10 +49,11 @@ jobs:
         env:
           RELEASE_PHASE: preview
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          RELEASE_GITHUB_TOKEN: ${{ github.token }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.PROCFLOW_PROD_DB_ONLY_TOKEN }}
         run: node scripts/procureflow_site_tracking_db_release.mjs
   apply:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'SPLGit-Project/ProcureFlow-App' && github.ref == 'refs/heads/main' && github.ref_protected && github.sha == inputs.reviewed_sha && inputs.phase == 'apply' && inputs.preview_run_id != ''
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'SPLGit-Project/ProcureFlow-App' && github.ref == 'refs/heads/main' && github.ref_protected && github.actor_id == '175673206' && github.sha == inputs.reviewed_sha && inputs.phase == 'apply' && inputs.preview_run_id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 8
     environment: ProcureFlow-PROD-DB-Only
@@ -71,5 +73,6 @@ jobs:
           RELEASE_PHASE: apply
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
           REVIEWED_PREVIEW_RUN_ID: ${{ inputs.preview_run_id }}
+          RELEASE_GITHUB_TOKEN: ${{ github.token }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.PROCFLOW_PROD_DB_ONLY_TOKEN }}
         run: node scripts/procureflow_site_tracking_db_release.mjs

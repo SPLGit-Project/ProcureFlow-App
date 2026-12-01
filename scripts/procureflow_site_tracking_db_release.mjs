@@ -7,6 +7,13 @@ import { fileURLToPath } from 'node:url';
 const project = 'yasosgkznoxamysutxfc';
 const repo = 'SPLGit-Project/ProcureFlow-App';
 const branch = 'refs/heads/main';
+const owner = 'SPLGit-Project';
+const ownerId = '175673206';
+const releaseEnvironment = 'ProcureFlow-PROD-DB-Only';
+const workflowPath = '.github/workflows/procureflow-prod-db-only.yml';
+const previewStep = 'Preview exact site-tracking migration';
+const runIdFormat = /^[1-9][0-9]{5,14}$/;
+const previewLifetimeMs = 24 * 60 * 60 * 1000;
 const readRef = '20261126093513';
 const old = '20261126000000_teams_bot_installations.sql';
 const restoredOld = '20261126001351_20261126000000_teams_bot_installations.sql';
@@ -27,6 +34,8 @@ const auditCodes = new Set([
   'CONFIDENTIAL_LEDGER_HASH_MISMATCH', 'MIGRATION_FILESET_MISMATCH', 'CLI_VERSION_MISMATCH',
   'CLI_LINK_NOT_VERIFIED', 'CLI_PREVIEW_NOT_VERIFIED', 'CLI_SCOPE_MISMATCH',
   'WRONG_APPROVAL_STAGE', 'APPLY_NOT_CONFIRMED', 'AFTER_LEDGER_NOT_CONFIRMED',
+  'GITHUB_REVIEW_METADATA_UNAVAILABLE', 'OWNER_APPROVAL_NOT_VERIFIED',
+  'PREVIEW_RECEIPT_NOT_VERIFIED', 'REVIEWED_MAIN_MOVED',
 ]);
 const knownMigration = /^(\d{14})_[a-zA-Z0-9_-]+\.sql$/;
 
@@ -34,14 +43,60 @@ export function verifyEvent(env) {
   if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
       || env.GITHUB_REPOSITORY !== repo || env.GITHUB_REF !== branch || env.GITHUB_REF_PROTECTED !== 'true'
       || !env.REVIEWED_SHA || !/^[0-9a-f]{40}$/.test(env.REVIEWED_SHA)
-      || env.GITHUB_SHA !== env.REVIEWED_SHA) fail('WRONG_REVIEWED_REF');
+      || env.GITHUB_SHA !== env.REVIEWED_SHA || env.GITHUB_ACTOR_ID !== ownerId
+      || env.GITHUB_ACTOR !== owner || env.GITHUB_TRIGGERING_ACTOR !== owner
+      || env.GITHUB_RUN_ATTEMPT !== '1' || !runIdFormat.test(env.GITHUB_RUN_ID ?? '')) fail('WRONG_REVIEWED_REF');
 }
 
 export function verifyPhase(env) {
   const phase = env.RELEASE_PHASE;
   if ((phase !== 'preview' && phase !== 'apply') || env.GITHUB_JOB !== phase) fail('WRONG_APPROVAL_STAGE');
-  if (phase === 'apply' && !/^[1-9][0-9]{5,15}$/.test(env.REVIEWED_PREVIEW_RUN_ID ?? '')) fail('WRONG_APPROVAL_STAGE');
+  if (phase === 'apply' && (!runIdFormat.test(env.REVIEWED_PREVIEW_RUN_ID ?? '')
+      || env.REVIEWED_PREVIEW_RUN_ID === env.GITHUB_RUN_ID)) fail('WRONG_APPROVAL_STAGE');
   return phase;
+}
+
+export function verifyOwnerApproval(records) {
+  if (!Array.isArray(records)) fail('OWNER_APPROVAL_NOT_VERIFIED');
+  const matching = records.filter(record => Array.isArray(record?.environments)
+    && record.environments.some(element => element?.name === releaseEnvironment));
+  if (matching.length !== 1 || matching[0].state !== 'approved'
+    || matching[0].user?.login !== owner || String(matching[0].user?.id) !== ownerId) fail('OWNER_APPROVAL_NOT_VERIFIED');
+}
+
+export function verifyMain(status, sha) {
+  if (status?.name !== 'main' || status?.protected !== true || status.commit?.sha !== sha) fail('REVIEWED_MAIN_MOVED');
+}
+
+export function verifyPreviewReceipt(run, jobs, approvals, id, sha, now = Date.now()) {
+  const last = Date.parse(run?.updated_at ?? '');
+  if (!runIdFormat.test(id) || String(run?.id) !== id || run.status !== 'completed' || run.conclusion !== 'success'
+    || run.head_sha !== sha || run.head_branch !== 'main' || run.repository?.full_name !== repo
+    || run.event !== 'workflow_dispatch' || run.run_attempt !== 1
+    || ![workflowPath, workflowPath + '@main', workflowPath + '@refs/heads/main'].includes(run.path)
+    || run.actor?.login !== owner || String(run.actor?.id) !== ownerId
+    || run.triggering_actor?.login !== owner || String(run.triggering_actor?.id) !== ownerId
+    || !Number.isFinite(last) || last > now || now - last > previewLifetimeMs) fail('PREVIEW_RECEIPT_NOT_VERIFIED');
+  const items = jobs?.jobs;
+  if (!Array.isArray(items) || items.length !== jobs.total_count || items.length > 2) fail('PREVIEW_RECEIPT_NOT_VERIFIED');
+  const preview = items.filter(job => job?.name === 'preview');
+  if (preview.length !== 1 || preview[0].status !== 'completed' || preview[0].conclusion !== 'success'
+    || String(preview[0].run_id) !== id || preview[0].head_sha !== sha
+    || !Array.isArray(preview[0].steps)
+    || !preview[0].steps.some(step => step?.name === previewStep && step.status === 'completed' && step.conclusion === 'success')
+    || items.some(job => job?.name !== 'preview' && !(job?.name === 'apply' && job.status === 'completed' && job.conclusion === 'skipped'))) fail('PREVIEW_RECEIPT_NOT_VERIFIED');
+  verifyOwnerApproval(approvals);
+}
+
+async function githubRead(route, token) {
+  try {
+    const response = await fetch(`https://api.github.com/repos/${repo}${route}`, {
+      method: 'GET', headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10' },
+      redirect: 'error', signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) fail('GITHUB_REVIEW_METADATA_UNAVAILABLE');
+    return await response.json();
+  } catch { fail('GITHUB_REVIEW_METADATA_UNAVAILABLE'); }
 }
 
 export function verifyLedger(rows) {
@@ -92,9 +147,10 @@ async function readMetadata(route, token) {
 
 function runCli(args, timeout = 90000) {
   // Never echo the child process output, even on failure.
+  const { RELEASE_GITHUB_TOKEN: _githubToken, ...cliEnv } = process.env;
   const command = spawnSync('supabase', args, {
     stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
-    env: { ...process.env, SUPABASE_TELEMETRY_DISABLED: '1' },
+    env: { ...cliEnv, SUPABASE_TELEMETRY_DISABLED: '1' },
     timeout, maxBuffer: 1024 * 1024,
   });
   return { ok: !command.error && command.status === 0, out: [command.stdout, command.stderr].filter(Boolean).join('\n') };
@@ -104,6 +160,20 @@ async function main() {
   verifyEvent(process.env);
   const phase = verifyPhase(process.env);
   if (execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== process.env.REVIEWED_SHA) fail('WRONG_CHECKOUT');
+  const gitHubToken = process.env.RELEASE_GITHUB_TOKEN;
+  if (!gitHubToken) fail('GITHUB_REVIEW_METADATA_UNAVAILABLE');
+  const reviewed = process.env.REVIEWED_SHA;
+  verifyMain(await githubRead('/branches/main', gitHubToken), reviewed);
+  verifyOwnerApproval(await githubRead(`/actions/runs/${process.env.GITHUB_RUN_ID}/approvals`, gitHubToken));
+  if (phase === 'apply') {
+    const id = process.env.REVIEWED_PREVIEW_RUN_ID;
+    const route = `/actions/runs/${id}`;
+    const [run, jobs, approvals] = await Promise.all([
+      githubRead(route, gitHubToken), githubRead(`${route}/jobs?filter=latest&per_page=20`, gitHubToken),
+      githubRead(`${route}/approvals`, gitHubToken),
+    ]);
+    verifyPreviewReceipt(run, jobs, approvals, id, reviewed);
+  }
   const cli = runCli(['--version'], 20000);
   if (!cli.ok || !/^2\.120\.0\b/m.test(cli.out)) fail('CLI_VERSION_MISMATCH');
   const token = process.env.SUPABASE_ACCESS_TOKEN;
@@ -141,7 +211,9 @@ async function main() {
     verifyPreview(preview.out);
     console.log(`PROCFLOW_READ_ONLY_PREVIEW=PASS applied=${expected.versionCount} pending=${newFile}`);
     if (phase === 'preview') return;
-    // This job exists only in an explicitly dispatched, independently approved environment run.
+    verifyMain(await githubRead('/branches/main', gitHubToken), reviewed);
+    verifyLedger(await readMetadata('/database/migrations', token));
+    // This job exists only in a separate explicit dispatch with recorded owner environment approval.
     // Stop after an uncertain apply response; a subsequent read-only receipt must determine state.
     const applied = runCli(applyArgs(scratch));
     if (!applied.ok) fail('APPLY_NOT_CONFIRMED');
