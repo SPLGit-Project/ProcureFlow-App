@@ -4,9 +4,12 @@ import { readFile } from 'node:fs/promises';
 
 const read = (relPath) => readFile(new URL(`../../${relPath}`, import.meta.url), 'utf8');
 
-test('AppContext visibility handler checks currentUserRef instead of stale closed-over currentUser', async () => {
+test('Auth defers work outside the Supabase listener and skips an already hydrated account', async () => {
   const src = await read('context/AppContext.tsx');
-  assert.match(src, /const activeUser = currentUserRef\.current;\s*if \(activeUser && \(now - lastFetchTime\.current < 5 \* 60 \* 1000\)\)/);
+  assert.match(src, /onAuthStateChange\(\(event, session\) => \{[\s\S]*?setTimeout\(\(\) => \{[\s\S]*?onAuthEvent\(event, session\)/);
+  assert.match(src, /authenticatedSubjectRef\.current === subject/);
+  assert.doesNotMatch(src, /onAuthStateChange\(async/);
+  assert.doesNotMatch(src, /handleVisibilityChange/);
   assert.match(src, /if \(!force && inFlightReloadRef\.current\) \{\s*return inFlightReloadRef\.current;\s*\}/);
   assert.match(src, /canViewIngestionQueue \? safeFetch\(db\.getEmailIngestionQueue\(\), \[\], 'emailQueue'\)/);
 });

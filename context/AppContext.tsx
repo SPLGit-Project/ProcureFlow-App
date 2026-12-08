@@ -124,6 +124,25 @@ const userHasAssignedRole = (user: Pick<User, 'role' | 'realRole' | 'roleIds'> |
     getAssignedRoleIds(user).includes(roleId)
 );
 
+const validTheme = (value: unknown): UserPreferences['theme'] | undefined =>
+    value === 'light' || value === 'dark' ? value : undefined;
+
+const pendingThemeKey = (subject: string) => 'procureflow:pending-theme:' + subject;
+
+function readBrowserTheme(key: string) {
+    try { return validTheme(localStorage.getItem(key)); }
+    catch { return undefined; }
+}
+
+function rememberBrowserTheme(key: string, value: UserPreferences['theme'] | null) {
+    try {
+        if (value === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, value);
+    } catch {
+        // The account preference and the in-memory choice still work if storage is blocked.
+    }
+}
+
 const mapAuthUserRow = (row: DbUserAuthRow): User => {
     const roleIds = getAssignedRoleIds({
         role: row.role_id,
@@ -436,11 +455,26 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
 
   // Auth Config is now managed in the backend (env vars/Azure)
 
-  // Theme State
-  const [theme, _setTheme] = useState<'light' | 'dark'>(() => {
-      const saved = localStorage.getItem('app-theme');
-      return (saved === 'light' || saved === 'dark') ? saved : 'dark';
-  });
+  const authenticatedSubjectRef = React.useRef<string | null>(null);
+  const pendingThemesRef = React.useRef(new Map<string, UserPreferences['theme']>());
+  const themeWriteQueueRef = React.useRef(Promise.resolve());
+  const [theme, _setTheme] = useState<UserPreferences['theme']>(() => readBrowserTheme('app-theme') ?? 'dark');
+
+  const persistAccountTheme = (subject: string, selected: UserPreferences['theme']) => {
+      themeWriteQueueRef.current = themeWriteQueueRef.current.then(async () => {
+          if (authenticatedSubjectRef.current !== subject || pendingThemesRef.current.get(subject) !== selected) return;
+          const { data, error } = await supabase.auth.updateUser({ data: { procureflowTheme: selected } });
+          if (error) throw error;
+          if (data.user?.id === subject && data.user.user_metadata?.procureflowTheme === selected &&
+              pendingThemesRef.current.get(subject) === selected) {
+              pendingThemesRef.current.delete(subject);
+              rememberBrowserTheme(pendingThemeKey(subject), null);
+          }
+      }).catch(error => {
+          // Keep the user's local choice while the account write is unavailable.
+          console.error('Unable to save account theme', error);
+      });
+  };
 
   const savePreferences = async (updates: Partial<UserPreferences>) => {
       if (!currentUser) return;
@@ -462,10 +496,15 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
       }
   };
 
-  const setTheme = (newTheme: 'light' | 'dark') => {
+  const setTheme = (newTheme: UserPreferences['theme']) => {
       _setTheme(newTheme);
-      localStorage.setItem('app-theme', newTheme);
-      savePreferences({ theme: newTheme });
+      rememberBrowserTheme('app-theme', newTheme);
+      const subject = authenticatedSubjectRef.current;
+      if (subject) {
+          pendingThemesRef.current.set(subject, newTheme);
+          rememberBrowserTheme(pendingThemeKey(subject), newTheme);
+          persistAccountTheme(subject, newTheme);
+      }
   };
 
   // Branding State
@@ -1023,10 +1062,6 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
     // ... (rest of code)
     
     
-  // Ref to prevent double-processing of auth events (listener + manual check overlap)
-  const isAuthProcessingRef = React.useRef(false);
-  const isCheckingSessionRef = React.useRef(false);
-
   // Auth Initialization
   useEffect(() => {
     let mounted = true;
@@ -1088,20 +1123,6 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
         setIsLoadingAuth(true);
         console.log("Auth: Initializing (Smart-Robust Mode)...");
 
-        // 0. Cleanup Stale Locks
-        // Supabase sometimes leaves 'sb-lock' keys if a tab crashes, causing deadlocks.
-        try {
-            for (let i = 0; i < localStorage.length; i++) {
-                const key = localStorage.key(i);
-                if (key && key.includes('sb-lock')) {
-                    console.log("Auth: Clearing stale lock:", key);
-                    localStorage.removeItem(key);
-                }
-            }
-        } catch (e) {
-            console.warn("Auth: Failed to clear locks", e);
-        }
-
         // 1. Check for tokens in URL
         const hash = globalThis.location.hash;
         const searchParams = new URLSearchParams(globalThis.location.search);
@@ -1117,32 +1138,22 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
         }
 
         let manualRecoveryTimeout: ReturnType<typeof setTimeout> | undefined;
+        const eventTimers = new Set<ReturnType<typeof setTimeout>>();
 
-        // 2. Setup Listener IMMEDIATELY
-        const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
+        const onAuthEvent = (eventType: string, session: Session | null) => {
             if (!mounted) return;
-            const eventType = event as string;
-            console.log(`Auth: Event fired: ${eventType}`, session?.user?.email);
-
-            if (manualRecoveryTimeout) clearTimeout(manualRecoveryTimeout);
-
-            if (eventType === 'TOKEN_REFRESHED') {
-                 // Nothing to do, but good to know session is keeping alive
-                 console.log("Auth: Session refreshed successfully.");
-            } else if (eventType === 'SIGNED_IN' || eventType === 'INITIAL_SESSION') {
+            if (eventType === 'SIGNED_IN' || eventType === 'INITIAL_SESSION') {
                 if (session) {
-                    await handleUserAuth(session);
-                } else if (eventType === 'INITIAL_SESSION') {
-                     console.log("Auth: INITIAL_SESSION - No session");
-                     // Check if we have a hash that wasn't processed
-                     if (globalThis.location.hash && globalThis.location.hash.includes('access_token')) {
-                         console.warn("Auth: INITIAL_SESSION fired but hash exists. Supabase missed it?");
-                         // Let the manual recovery handle it below
-                     } else {
-                         setIsLoadingAuth(false);
-                     }
+                    globalThis.clearTimeout(manualRecoveryTimeout);
+                    queueAuthSession(session);
+                } else if (eventType === 'INITIAL_SESSION' && !hash.includes('access_token=')) {
+                    setIsLoadingAuth(false);
                 }
             } else if (eventType === 'SIGNED_OUT') {
+                globalThis.clearTimeout(manualRecoveryTimeout);
+                authGeneration++;
+                queuedSubject = null;
+                authenticatedSubjectRef.current = null;
                 console.log("Auth: Signed out");
                 clearFeatureUpdatePresentation(sessionStorage);
                 setAuthSessionId(null);
@@ -1170,6 +1181,17 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
                 }
                 logoutReasonRef.current = null;
             }
+        };
+
+        // GoTrue can emit SIGNED_IN while the session lock is held, including on tab resume.
+        // Return synchronously so reads and other auth calls never wait on their own lock.
+        const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+            if (event !== 'SIGNED_IN' && event !== 'INITIAL_SESSION' && event !== 'SIGNED_OUT') return;
+            const timer = globalThis.setTimeout(() => {
+                eventTimers.delete(timer);
+                onAuthEvent(event, session);
+            }, 0);
+            eventTimers.add(timer);
         });
 
         // 3. Manual Token Recovery / Fallback
@@ -1177,7 +1199,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
         if (hash && hash.includes('access_token=')) {
             console.log("Auth: OAuth fragment detected. Arming manual recovery...");
             manualRecoveryTimeout = globalThis.setTimeout(async () => {
-                if (!mounted || isAuthenticated) return;
+                if (!mounted || authenticatedSubjectRef.current) return;
                 
                 console.warn("Auth: Supabase auto-detection timed out. Attempting MANUAL RECOVERY.");
                 
@@ -1197,7 +1219,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
                         
                         if (session) {
                             console.log("Auth: Manual recovery SUCCESS!", session.user.email);
-                            await handleUserAuth(session);
+                            queueAuthSession(session);
                             // Clean URL
                             globalThis.history.replaceState({}, document.title, globalThis.location.pathname);
                         }
@@ -1210,50 +1232,32 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
             }, 2500); // 2.5s wait
         }
 
-        // 4. Initial Session Check (Debounced/Fallback)
-        // Only run this if onAuthStateChange doesn't fire within 500ms
-        const initCheckTimeout = setTimeout(() => {
-             if (!mounted) return;
-             console.log("Auth: No immediate event from listener, checking session manually...");
-             
-             supabase.auth.getSession().then(({ data: { session }, error }) => {
-                if (error) {
-                    console.error("Auth: Manual getSession error:", error);
-                    if (mounted && isLoadingAuth && !hash) setIsLoadingAuth(false);
-                    return;
-                }
-
-                if (session && mounted) {
-                    if (manualRecoveryTimeout) clearTimeout(manualRecoveryTimeout);
-                    console.log("Auth: Manual getSession found session", session.user.id);
-                    handleUserAuth(session);
-                } else if (mounted && !hash) {
-                     // No session, no hash -> probably anon
-                     setIsLoadingAuth(false);
-                }
-            });
-        }, 500);
-
-        // Store timeout in a way we can clear if event fires?
-        // Actually, we can just let it run, but check isAuthProcessingRef inside handleUserAuth
-
         return () => {
-             subscription?.unsubscribe();
-             clearTimeout(initCheckTimeout);
+            subscription.unsubscribe();
+            globalThis.clearTimeout(manualRecoveryTimeout);
+            eventTimers.forEach(timer => globalThis.clearTimeout(timer));
         };
     };
 
-    const handleUserAuth = async (session: Session, silent = false) => {
-        if (!mounted) return;
-        
-        // Prevent concurrent processing
-        if (isAuthProcessingRef.current) {
-             console.log("Auth: Processing already in progress, skipping duplicate call.");
-             return;
-        }
-        isAuthProcessingRef.current = true;
+    let authGeneration = 0;
+    let queuedSubject: string | null = null;
+    let hydration = Promise.resolve();
 
-        if (!silent) setIsLoadingAuth(true);
+    const queueAuthSession = (session: Session) => {
+        const subject = session.user.id;
+        if (!mounted || authenticatedSubjectRef.current === subject || queuedSubject === subject) return;
+        queuedSubject = subject;
+        const generation = ++authGeneration;
+        hydration = hydration.then(async () => {
+            if (!mounted || generation !== authGeneration) return;
+            await handleUserAuth(session, generation);
+            if (generation === authGeneration) queuedSubject = null;
+        });
+    };
+
+    const handleUserAuth = async (session: Session, generation: number) => {
+        const isCurrent = () => mounted && generation === authGeneration;
+        setIsLoadingAuth(true);
         try {
             const email = (
                 session.user.email || 
@@ -1302,6 +1306,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
                 error = idResult.error;
             }
 
+            if (!isCurrent()) return;
             if (error) {
                 console.error("Auth: Error fetching user from DB:", error);
                 throw error;
@@ -1317,13 +1322,11 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
                  else console.log("Auth: Identity linked successfully.");
             }
 
+            if (!isCurrent()) return;
+
             // 5. Load Persistent Preferences
             if (userData?.preferences) {
-                const { theme: pTheme, activeSiteIds: pSites } = userData.preferences;
-                if (pTheme) {
-                    _setTheme(pTheme);
-                    localStorage.setItem('app-theme', pTheme);
-                }
+                const { activeSiteIds: pSites } = userData.preferences;
                 // Only restore DB site preferences when there is NO existing localStorage
                 // selection. localStorage is the authoritative source for an active session
                 // (it reflects the user's most recent explicit choice). The DB copy acts as
@@ -1479,12 +1482,26 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
                  }
             }
 
-            if (mounted) {
+            if (isCurrent()) {
+                authenticatedSubjectRef.current = session.user.id;
                 console.log("Auth: Successfully authenticated user:", userData.email, "Status:", userData.status);
                 
-                // This is a display preference, never an authorization claim. Auth
-                // metadata also supports legacy profiles whose IDs differ from auth.uid().
-                userData.preferences = { theme, activeSiteIds, ...userData.preferences,
+                // Account metadata is used only for display preferences. Legacy profiles
+                // may have a different ID from the authenticated identity.
+                const subject = session.user.id;
+                const pendingTheme = pendingThemesRef.current.get(subject) ?? readBrowserTheme(pendingThemeKey(subject));
+                const accountTheme = validTheme(session.user.user_metadata?.procureflowTheme);
+                const restoredTheme = pendingTheme ?? accountTheme ?? validTheme(userData.preferences?.theme) ??
+                    readBrowserTheme('app-theme') ?? 'dark';
+                _setTheme(restoredTheme);
+                if (pendingTheme && pendingTheme !== accountTheme) {
+                    pendingThemesRef.current.set(subject, pendingTheme);
+                    persistAccountTheme(subject, pendingTheme);
+                } else if (pendingTheme) {
+                    pendingThemesRef.current.delete(subject);
+                    rememberBrowserTheme(pendingThemeKey(subject), null);
+                }
+                userData.preferences = { activeSiteIds, ...userData.preferences, theme: restoredTheme,
                     featureUpdatesHidden: session.user.user_metadata?.featureUpdatesHidden === true };
                 setCurrentUser(applySessionRoleOverride(userData));
                 setAuthSessionId(getFeatureUpdateSessionId(session.access_token, session.user.last_sign_in_at || session.user.id));
@@ -1546,84 +1563,30 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
             }
         } catch (err) {
             console.error("Auth: handleUserAuth failed:", err);
-            if (mounted) {
+            if (isCurrent()) {
+                authenticatedSubjectRef.current = null;
                 setIsAuthenticated(false);
                 setCurrentUser(null);
                 logAction('AUTH_FAILED', { email: session.user.email, error: (err as Error).message });
             }
         } finally {
-            isAuthProcessingRef.current = false;
-            if (mounted && !silent) setIsLoadingAuth(false);
+            if (isCurrent()) setIsLoadingAuth(false);
         }
     };
 
-    const authPromise = initializeAuth();
-
-    // --- Session Keep-Alive & Visibility Handler ---
-    const handleVisibilityChange = async () => {
-        if ((document.visibilityState === 'visible' || document.hasFocus()) && mounted) {
-            if (isCheckingSessionRef.current) return;
-            
-            try {
-                isCheckingSessionRef.current = true;
-                const now = Date.now();
-                const activeUser = currentUserRef.current;
-                if (activeUser && (now - lastFetchTime.current < 5 * 60 * 1000)) {
-                    console.log("Auth: App focused/visible, data is fresh. Skipping checks.");
-                    return;
-                }
-
-                console.log("Auth: App focused/visible, checking session...");
-                const { data: { session } } = await supabase.auth.getSession();
-                
-                if (session) {
-                     const sessEmail = (
-                         session.user.email || 
-                         session.user.user_metadata?.preferred_username || 
-                         session.user.user_metadata?.email || 
-                         session.user.user_metadata?.custom_claims?.upn || 
-                         ''
-                     ).toLowerCase().trim();
-                     if (!activeUser || sessEmail !== activeUser.email.toLowerCase()) {
-                         await handleUserAuth(session, true); 
-                     } else {
-                         await handleUserAuth(session, true);
-                     }
-                } else {
-                     if (mounted && isLoadingAuth) setIsLoadingAuth(false);
-                }
-            } catch (e) {
-                console.error("Visibility check failed", e);
-            } finally {
-                isCheckingSessionRef.current = false;
-            }
-        }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    globalThis.addEventListener('focus', handleVisibilityChange);
-    
-    // Passive Keep-Alive Ping (Every 9 minutes)
-    const keepAliveInterval = setInterval(async () => {
-            if (mounted && !document.hidden) {
-                console.log("Auth: Keep-alive ping...");
-                await supabase.auth.getSession(); 
-            }
-    }, 9 * 60 * 1000);
-
+    const unsubscribeAuth = initializeAuth();
+    // The client's autoRefreshToken owns foreground/session refresh. The independent idle
+    // timer below still enforces the existing application inactivity policy.
     return () => {
         mounted = false;
         clearTimeout(safetyTimeout);
-        clearInterval(keepAliveInterval);
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-        globalThis.removeEventListener('focus', handleVisibilityChange);
-        if (typeof authPromise === 'function') authPromise();
+        unsubscribeAuth?.();
     };
   }, []); // Eslint might warn about reloadData dependency, but we want this to run once on mount.
 
   // Apply Theme & Branding to DOM
   useEffect(() => {
-    localStorage.setItem('app-theme', theme);
+    rememberBrowserTheme('app-theme', theme);
     const root = globalThis.document.documentElement;
     if (theme === 'dark') {
         root.classList.add('dark');
