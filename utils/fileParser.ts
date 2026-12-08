@@ -855,6 +855,9 @@ export function parseStockFileEnhanced(file: File): Promise<EnhancedParseResult>
                 let primaryConfidence: MappingConfidence = { overall: 0, hasErrors: true, missingRequired: ['supplierSku'] };
 
                 workbook.SheetNames.forEach((sName, sIdx) => {
+                    // Simba's arrivals detail is future supply. The Stock Report already carries its incoming totals.
+                    if (normalizeHeader(sName) === 'arrivals by month') return;
+
                     const sheet = workbook.Sheets[sName];
                     if (!sheet) return;
                     const sheetRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' }) as any[][];

@@ -52,6 +52,37 @@ await check('NCC import reads physical SOH, not future-order quantities', () => 
 await check('NCC import retains supplier identifiers and separates contract ranges', () => assert.deepEqual(parsed.data.map(r => [r.sourceSupplierSku, r.stockType]), [['MSPL002', 'CUSTOM'], ['M88012', 'STANDARD']]));
 await check('Stock and price stay in the same NCC range', () => { const r = parsed.data.find(r => r.stockType === 'CUSTOM'); assert.equal(r.stockOnHand, 2640); assert.equal(r.sellPrice, 5.56); });
 await check('Excel date headers remain incoming-supply fields', () => assert.equal(parsed.data[0].incomingStock[0].qty, 13360));
+const simbaStock = XLSX.utils.aoa_to_sheet([
+  ['', 'Stock Report in Quantity'], ['', 'As per 07/12/2026'],
+  ['Division/Location', 'Stock Group Customer', 'SPL Holdings'], [],
+  ['SKU', 'Product', 'Customer Item Description', 'Customer Stock Code', 'Range', 'Category', 'Sub Category', 'StockType', 'StockType', 'Carton Qty', 'SOH $ @ Sell', 'Sell $', 'SOH', 'Committed', 'Back Ordered', 'Available', '', 'Total Stock', 'Dec 2026'],
+  ['1149SA', 'Face Washer', 'Face Washer', 'FW2', 'Face Washer', 'Accommodation', 'Towelling', 'Facewasher', 'BSR', 250, 62671.35, 0.51, 122885, 0, 0, 122885, '', 158500, 158500]
+]);
+const simbaArrivals = XLSX.utils.aoa_to_sheet([
+  ['Stock Arriving by Month'], ['As per 07/12/2026'], [],
+  ['Arrival Month', 'ETA WH', 'Note', 'PO Reference', 'SKU', 'Product', 'Quantity'],
+  ['Dec 2026', '08/12/2026', '', 'PO-1', '1149SA', 'Face Washer', 2000],
+  ['Dec 2026', '27/12/2026', '', 'PO-2', '1149SA', 'Face Washer', 30000]
+]);
+const parseSimba = async (sheets) => {
+  const workbook = XLSX.utils.book_new();
+  for (const [name, sheet] of sheets) XLSX.utils.book_append_sheet(workbook, sheet, name);
+  const array = XLSX.write(workbook, { type: 'array', bookType: 'xlsx' });
+  return parseStockFileEnhanced({ name: 'SPL Accommodation SOH and Stock on Order 07.12.2026.xlsx', arrayBuffer: async () => array });
+};
+await check('Simba arrivals never become current stock and dated incoming stock is preserved', async () => {
+  const result = await parseSimba([['Arrivals by Month', simbaArrivals], ['Stock Report', simbaStock]]);
+  assert.equal(result.success, true);
+  assert.equal(result.detectedSupplier.name, 'Simba Accommodation');
+  assert.deepEqual(result.data.map(row => [row.supplierSku, row.customerStockCode, row.stockOnHand, row.availableQty, row.cartonQty]),
+    [['1149SA', 'FW2', 122885, 122885, 250]]);
+  assert.deepEqual(result.data[0].incomingStock, [{ month: '2026-12', qty: 158500 }]);
+});
+await check('A Simba arrivals-only workbook cannot replace a current-stock snapshot', async () => {
+  const result = await parseSimba([['Arrivals by Month', simbaArrivals]]);
+  assert.equal(result.success, false);
+});
+
 const suppliers = [{ id: 'supplier', name: 'HOST Supplies' }, { id: 'alias', name: 'HOST Supplies Pty Ltd' }, { id: 'other', name: 'Other' }];
 const maps = ['a', 'b'].map((id, i) => ({ id, productId: id, supplierId: i ? 'alias' : 'supplier', supplierSku: 'POOL', mappingStatus: 'CONFIRMED', packConversionFactor: 1 }));
 const snapshot = { id: 'snap', supplierId: 'supplier', supplierSku: 'POOL', snapshotDate: '2026-10-05T00:00:00Z', availableQty: 100, stockOnHand: 500, sellPrice: 7.21 };
