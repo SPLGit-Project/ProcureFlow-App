@@ -144,9 +144,10 @@ export const MultiSiteSelector: React.FC<MultiSiteSelectorProps> = ({
                                     </button>
                                     <button type="button"
                                         onClick={() => onChange([])}
-                                        className="text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded-md text-gray-500 dark:text-gray-400 hover:text-red-600 hover:bg-white dark:hover:bg-white/20 dark:hover:text-red-400 shadow-xs transition-all cursor-pointer"
+                                        className="text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded-md text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 shadow-xs transition-all cursor-pointer"
+                                        title="Clear all selected sites"
                                     >
-                                        None
+                                        Clear All
                                     </button>
                                 </div>
                                 <span className="text-[11px] font-semibold text-gray-500 dark:text-gray-400">

@@ -211,6 +211,8 @@ interface DeliveryReconciliationRow extends ReportRow {
     supplier: string;
     site: string;
     item: string;
+    requestDate: string;
+    latestDeliveryDate: string;
     orderedQty: number;
     receivedQty: number;
     pendingQty: number;
@@ -259,7 +261,7 @@ const REPORT_TITLES: Record<ReportType, string> = {
     DELIVERY_VARIANCE: 'Delivery Variance Analysis',
     FINANCE_SUMMARY: 'Finance Capitalization Summary',
     PO_STATUS: 'All PO Status Report',
-    DELIVERY_RECONCILIATION: 'Full Delivery Reconciliation',
+    DELIVERY_RECONCILIATION: 'Linen Purchase History',
     ITEM_REQUEST_HISTORY: 'Item Request History by Site',
     MONTHLY_SUMMARY: 'Monthly PO & Receipting Summary',
     LINEN_INJECTION: 'Linen Injection Report',
@@ -276,7 +278,7 @@ const REPORT_DESCRIPTIONS: Record<ReportType, string> = {
     DELIVERY_VARIANCE: 'Exception-only view of pending, over-delivered, and short-closed delivery lines that need review.',
     FINANCE_SUMMARY: 'Detailed breakdown of all received goods with their capitalization status and invoice numbers. Use this for month-end reconciliation.',
     PO_STATUS: 'High-level overview of all Purchase Orders and their current approval status in the workflow.',
-    DELIVERY_RECONCILIATION: 'Complete picture of order fulfillment. Compare ordered vs. received quantities across all PO lines to identify pending amounts and value variances.',
+    DELIVERY_RECONCILIATION: 'Track month-on-month linen purchase spend with Total Received as the headline metric alongside Total Ordered, Pending, and Variance across any selected date range.',
     ITEM_REQUEST_HISTORY: 'Search and select an item to see its most recent request activity at each site, with a detailed line-level export for deeper review.',
     MONTHLY_SUMMARY: 'Reconcile PO requests since July 2025. Groups POs monthly, showing total issued PO values, goods received (GR) values, and remaining open values.',
     LINEN_INJECTION: 'Comprehensive breakdown of all linen injected into circulation from closed purchase orders, detailing item quantities, unit pricing, and total injected value across sites and suppliers.',
@@ -523,6 +525,8 @@ const buildReconciliationRows = (pos: PORequest[]): DeliveryReconciliationRow[] 
             supplier: po.supplierName,
             site: po.site,
             item: line.itemName,
+            requestDate: po.requestDate || '',
+            latestDeliveryDate: getLatestDeliveryDateForLine(po, line.id) || '',
             orderedQty: ordered,
             receivedQty: received,
             pendingQty,
@@ -538,7 +542,7 @@ const buildReconciliationRows = (pos: PORequest[]): DeliveryReconciliationRow[] 
             varianceValueIncGst,
             status: po.status
         };
-    })).sort((a, b) => b.orderedValue - a.orderedValue);
+    })).sort((a, b) => b.receivedValue - a.receivedValue || b.orderedValue - a.orderedValue);
 };
 
 const buildItemRequestHistoryRows = (pos: PORequest[]): ItemRequestHistoryRow[] => {
@@ -1029,6 +1033,8 @@ const getCsvColumns = (report: ReportType, data: ReportRow[]): CsvColumn[] => {
     if (report === 'DELIVERY_RECONCILIATION') {
         return [
             { key: 'poNumber', label: 'PO Number' },
+            { key: 'requestDate', label: 'Request Date' },
+            { key: 'latestDeliveryDate', label: 'Latest Delivery Date' },
             { key: 'supplier', label: 'Supplier' },
             { key: 'site', label: 'Site' },
             { key: 'item', label: 'Item' },
@@ -1037,10 +1043,10 @@ const getCsvColumns = (report: ReportType, data: ReportRow[]): CsvColumn[] => {
             { key: 'pendingQty', label: 'Pending Qty' },
             { key: 'overQty', label: 'Over Qty' },
             { key: 'unitPrice', label: 'Unit Price' },
-            { key: 'orderedValue', label: 'Ordered Value (Ex GST)' },
-            { key: 'orderedValueIncGst', label: 'Ordered Value (Inc GST)' },
-            { key: 'receivedValue', label: 'Delivered Value (Ex GST)' },
-            { key: 'receivedValueIncGst', label: 'Delivered Value (Inc GST)' },
+            { key: 'receivedValue', label: 'Total Received (Ex GST)' },
+            { key: 'receivedValueIncGst', label: 'Total Received (Inc GST)' },
+            { key: 'orderedValue', label: 'Total Ordered (Ex GST)' },
+            { key: 'orderedValueIncGst', label: 'Total Ordered (Inc GST)' },
             { key: 'pendingValue', label: 'Pending Value (Ex GST)' },
             { key: 'varianceValue', label: 'Value Variance (Ex GST)' },
             { key: 'status', label: 'PO Status' }
@@ -1267,7 +1273,7 @@ const MultiSiteSlicer: React.FC<MultiSiteSlicerProps> = ({
         return () => document.removeEventListener('keydown', handleEsc);
     }, [isOpen]);
 
-    const isAllSelected = selectedSites.length === 0 || selectedSites.includes('ALL') || selectedSites.length === availableSites.length;
+    const isAllSelected = selectedSites.includes('ALL') || (availableSites.length > 0 && selectedSites.length === availableSites.length);
 
     const handleToggle = (site: string) => {
         if (isAllSelected) {
@@ -1275,7 +1281,7 @@ const MultiSiteSlicer: React.FC<MultiSiteSlicerProps> = ({
             onChange(rest);
         } else if (selectedSites.includes(site)) {
             const next = selectedSites.filter((s) => s !== site);
-            onChange(next.length === 0 ? ['ALL'] : next);
+            onChange(next);
         } else {
             const next = [...selectedSites, site];
             if (next.length === availableSites.length) {
@@ -1369,14 +1375,16 @@ const MultiSiteSlicer: React.FC<MultiSiteSlicerProps> = ({
                                 onClick={handleSelectAll}
                                 className="px-2 py-0.5 text-[10px] font-bold text-gray-700 dark:text-gray-300 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors shadow-xs"
                             >
-                                All
+                                Select All
                             </button>
                             <button
                                 type="button"
                                 onClick={handleClearNone}
-                                className="px-2 py-0.5 text-[10px] font-bold text-gray-500 dark:text-gray-400 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded hover:text-red-600 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors shadow-xs"
+                                data-testid="site-slicer-clear-all"
+                                className="px-2 py-0.5 text-[10px] font-bold text-red-600 dark:text-red-400 bg-white dark:bg-gray-800 border border-red-200 dark:border-red-900/50 rounded hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors shadow-xs"
+                                title="Clear all selected sites so you can pick one or more easily"
                             >
-                                None
+                                Clear All
                             </button>
                         </div>
                     </div>
@@ -1475,9 +1483,11 @@ const ReportingView = () => {
     const [selectedSupplier, setSelectedSupplier] = useState('ALL');
     const [selectedItemId, setSelectedItemId] = useState('ALL');
     const [selectedReason, setSelectedReason] = useState<string>('ALL');
-    const [dateRangeType, setDateRangeType] = useState<'RECENT' | 'HISTORICAL' | 'ALL' | 'CUSTOM' | 'MONTH'>(() => {
+    const [dateRangeType, setDateRangeType] = useState<'RECENT' | 'LAST_6_MONTHS' | 'LAST_12_MONTHS' | 'HISTORICAL' | 'ALL' | 'CUSTOM' | 'MONTH'>(() => {
         const saved = sessionStorage.getItem('pf_active_report');
-        return saved === 'LINEN_INJECTION' ? 'ALL' : 'RECENT';
+        if (saved === 'LINEN_INJECTION') return 'ALL';
+        if (saved === 'DELIVERY_RECONCILIATION') return 'LAST_12_MONTHS';
+        return 'RECENT';
     });
     const [selectedMonth, setSelectedMonth] = useState<string>('ALL');
     const [customStartDate, setCustomStartDate] = useState('');
@@ -1506,7 +1516,7 @@ const ReportingView = () => {
     const isDeliveryReport = DELIVERY_REPORTS.includes(activeReport);
     const isItemHistoryReport = activeReport === 'ITEM_REQUEST_HISTORY';
     const isLinenInjectionReport = activeReport === 'LINEN_INJECTION';
-    const isDateFilterableReport = isItemHistoryReport || isLinenInjectionReport;
+    const isDateFilterableReport = isItemHistoryReport || isLinenInjectionReport || activeReport === 'DELIVERY_RECONCILIATION';
     const isFilterableReport = FILTERABLE_REPORTS.includes(activeReport);
     const canUseChart = activeReport === 'ALL_DELIVERIES' || isDeliveryReport || isItemHistoryReport || activeReport === 'MONTHLY_SUMMARY' || isLinenInjectionReport || activeReport === 'SUPPLIER_INVENTORY' || activeReport === 'SUPPLIER_ITEM_MAPPING' || activeReport === 'SUPPLIER_PRICE_VARIANCE' || activeReport === 'STOCK_RESERVATIONS';
 
@@ -1533,7 +1543,13 @@ const ReportingView = () => {
     const availableMonths = useMemo(() => {
         const monthsMap = new Map<string, { year: number; month: number; label: string }>();
         reportData.forEach((row) => {
-            const rawDate = (activeReport === 'LINEN_INJECTION' ? (row.closedDate || row.latestDeliveryDate || row.requestDate) : row.requestDate) as string;
+            const rawDate = (
+                activeReport === 'LINEN_INJECTION'
+                    ? (row.closedDate || row.latestDeliveryDate || row.requestDate)
+                    : activeReport === 'DELIVERY_RECONCILIATION'
+                        ? (row.latestDeliveryDate || row.requestDate)
+                        : row.requestDate
+            ) as string;
             if (rawDate && rawDate !== '-') {
                 const d = new Date(rawDate);
                 if (!isNaN(d.getTime())) {
@@ -1562,7 +1578,7 @@ const ReportingView = () => {
         if (!isFilterableReport) return reportData;
 
         const query = searchTerm.trim().toLowerCase();
-        const isAllSites = selectedSites.length === 0 || selectedSites.includes('ALL');
+        const isAllSites = selectedSites.includes('ALL');
 
         return reportData.filter((row) => {
             const matchesSearch = !query || [
@@ -1601,7 +1617,13 @@ const ReportingView = () => {
                 if (dateRangeType === 'ALL') {
                     matchesDate = true;
                 } else {
-                    const rawDate = (activeReport === 'LINEN_INJECTION' ? (row.closedDate || row.latestDeliveryDate || row.requestDate) : row.requestDate) as string;
+                    const rawDate = (
+                        activeReport === 'LINEN_INJECTION'
+                            ? (row.closedDate || row.latestDeliveryDate || row.requestDate)
+                            : activeReport === 'DELIVERY_RECONCILIATION'
+                                ? (row.latestDeliveryDate || row.requestDate)
+                                : row.requestDate
+                    ) as string;
                     if (rawDate && rawDate !== '-') {
                         const dateTime = new Date(rawDate).getTime();
                         if (!isNaN(dateTime)) {
@@ -1616,6 +1638,14 @@ const ReportingView = () => {
                             } else if (dateRangeType === 'RECENT') {
                                 const threshold = new Date();
                                 threshold.setDate(threshold.getDate() - 30);
+                                matchesDate = dateTime >= threshold.getTime();
+                            } else if (dateRangeType === 'LAST_6_MONTHS') {
+                                const threshold = new Date();
+                                threshold.setMonth(threshold.getMonth() - 6);
+                                matchesDate = dateTime >= threshold.getTime();
+                            } else if (dateRangeType === 'LAST_12_MONTHS') {
+                                const threshold = new Date();
+                                threshold.setMonth(threshold.getMonth() - 12);
                                 matchesDate = dateTime >= threshold.getTime();
                             } else if (dateRangeType === 'HISTORICAL') {
                                 const startDate = new Date('2025-07-01T00:00:00');
@@ -1720,7 +1750,7 @@ const ReportingView = () => {
     }, [linenInjectionRows]);
 
     const handleSitesChange = (newSites: string[]) => {
-        setSelectedSites(newSites.length === 0 ? ['ALL'] : newSites);
+        setSelectedSites(newSites);
         if (activeReport === 'LINEN_INJECTION') {
             if (newSites.length === 1 && !newSites.includes('ALL') && chartMetric === 'SITE') {
                 setChartMetric('ITEM');
@@ -1765,7 +1795,7 @@ const ReportingView = () => {
         setSelectedSites(['ALL']);
         setSelectedSupplier('ALL');
         setSelectedItemId('ALL');
-        setDateRangeType(report === 'LINEN_INJECTION' ? 'ALL' : 'RECENT');
+        setDateRangeType(report === 'LINEN_INJECTION' ? 'ALL' : report === 'DELIVERY_RECONCILIATION' ? 'LAST_12_MONTHS' : 'RECENT');
         setSelectedMonth('ALL');
         setCustomStartDate('');
         setCustomEndDate('');
@@ -1970,9 +2000,9 @@ const ReportingView = () => {
         return Object.values(grouped).sort((a, b) => b.injectedValue - a.injectedValue).slice(0, 12);
     }, [linenInjectionRows, chartMetric]);
 
-    const isAllSitesSelected = selectedSites.length === 0 || selectedSites.includes('ALL') || selectedSites.length === siteOptions.length;
+    const isAllSitesSelected = selectedSites.includes('ALL') || (siteOptions.length > 0 && selectedSites.length === siteOptions.length);
 
-    const defaultDateRange = activeReport === 'LINEN_INJECTION' ? 'ALL' : 'RECENT';
+    const defaultDateRange = activeReport === 'LINEN_INJECTION' ? 'ALL' : activeReport === 'DELIVERY_RECONCILIATION' ? 'LAST_12_MONTHS' : 'RECENT';
     const isDateRangeFiltered = (dateRangeType as string) !== defaultDateRange ||
         ((dateRangeType as string) === 'MONTH' && selectedMonth !== 'ALL') ||
         customStartDate !== '' ||
@@ -2017,7 +2047,7 @@ const ReportingView = () => {
                             <ReportButton active={activeReport === 'ALL_DELIVERIES'} icon={Package} label="All Deliveries" onClick={() => switchReport('ALL_DELIVERIES')} />
                             <ReportButton active={activeReport === 'LINEN_INJECTION'} icon={PackageCheck} label="Linen Injection" onClick={() => switchReport('LINEN_INJECTION')} />
                             <ReportButton active={activeReport === 'DELIVERY_VARIANCE'} icon={TrendingUp} label="Delivery Variance" onClick={() => switchReport('DELIVERY_VARIANCE')} />
-                            <ReportButton active={activeReport === 'DELIVERY_RECONCILIATION'} icon={Layers} label="Full Reconciliation" onClick={() => switchReport('DELIVERY_RECONCILIATION')} />
+                            <ReportButton active={activeReport === 'DELIVERY_RECONCILIATION'} icon={Layers} label="Linen Purchase History" onClick={() => switchReport('DELIVERY_RECONCILIATION')} />
                             <ReportButton active={activeReport === 'ITEM_REQUEST_HISTORY'} icon={History} label="Item Request History" onClick={() => switchReport('ITEM_REQUEST_HISTORY')} />
                             <ReportButton active={activeReport === 'MONTHLY_SUMMARY'} icon={Calendar} label="Monthly PO & GR Summary" onClick={() => switchReport('MONTHLY_SUMMARY')} />
                             <ReportButton active={activeReport === 'EOM_BUDGET_RECONCILIATION'} icon={TrendingUp} label="EOM Budget & Spend Recon" onClick={() => switchReport('EOM_BUDGET_RECONCILIATION')} />
@@ -2234,7 +2264,7 @@ const ReportingView = () => {
                                                     setSelectedSupplier('ALL');
                                                     setSelectedItemId('ALL');
                                                     setSelectedReason('ALL');
-                                                    setDateRangeType(activeReport === 'LINEN_INJECTION' ? 'ALL' : 'RECENT');
+                                                    setDateRangeType(activeReport === 'LINEN_INJECTION' ? 'ALL' : activeReport === 'DELIVERY_RECONCILIATION' ? 'LAST_12_MONTHS' : 'RECENT');
                                                     setSelectedMonth('ALL');
                                                     setCustomStartDate('');
                                                     setCustomEndDate('');
@@ -2258,11 +2288,13 @@ const ReportingView = () => {
                                                         onChange={(event) => setDateRangeType(event.target.value as any)}
                                                         className="text-xs bg-white dark:bg-nocturne border border-gray-200 dark:border-gray-800 rounded-lg px-2.5 py-1.5 text-gray-900 dark:text-white focus:ring-1 focus:ring-[var(--color-brand)] focus:border-[var(--color-brand)] outline-none"
                                                     >
-                                                        <option value="ALL">All Time (Closed POs)</option>
-                                                        <option value="MONTH">Specific Month...</option>
+                                                        <option value="LAST_12_MONTHS">Last 12 Months</option>
+                                                        <option value="LAST_6_MONTHS">Last 6 Months</option>
                                                         <option value="RECENT">Last 30 Days</option>
                                                         <option value="HISTORICAL">Since July 2025</option>
+                                                        <option value="MONTH">Specific Month...</option>
                                                         <option value="CUSTOM">Custom Range...</option>
+                                                        <option value="ALL">All Time</option>
                                                     </select>
 
                                                     {dateRangeType === 'MONTH' && (
@@ -2360,7 +2392,14 @@ const ReportingView = () => {
                             ) : activeReport === 'DELIVERY_VARIANCE' && viewMode === 'CHART' ? (
                                 <DeliveryVarianceVisual rows={varianceRows} summary={varianceSummary} chartData={varianceChartData} />
                             ) : activeReport === 'DELIVERY_RECONCILIATION' && viewMode === 'CHART' ? (
-                                <DeliveryReconciliationVisual rows={reconciliationRows} summary={reconciliationSummary} />
+                                <DeliveryReconciliationVisual
+                                    rows={reconciliationRows}
+                                    summary={reconciliationSummary}
+                                    dateRangeType={dateRangeType}
+                                    selectedMonth={selectedMonth}
+                                    customStartDate={customStartDate}
+                                    customEndDate={customEndDate}
+                                />
                             ) : activeReport === 'ITEM_REQUEST_HISTORY' && viewMode === 'CHART' ? (
                                 <ItemRequestHistoryVisual summary={itemHistorySummary} chartData={itemHistoryChartData} selectedItemLabel={itemOptions.find((item) => item.id === selectedItemId)?.label || 'All items'} chartMetric={chartMetric} />
                             ) : activeReport === 'LINEN_INJECTION' && viewMode === 'CHART' ? (
@@ -2571,46 +2610,230 @@ const AllDeliveriesVisual = ({ data }: { data: Array<{ name: string; value: numb
 
 
 
-const DeliveryReconciliationVisual = ({ rows, summary }: { rows: DeliveryReconciliationRow[]; summary: { totalOrdered: number; totalReceived: number; totalPending: number; totalVariance: number; lineCount: number } }) => {
-    const chartData = useMemo(() => {
+const DeliveryReconciliationVisual = ({
+    rows,
+    summary,
+    dateRangeType,
+    selectedMonth,
+    customStartDate,
+    customEndDate,
+}: {
+    rows: DeliveryReconciliationRow[];
+    summary: { totalOrdered: number; totalReceived: number; totalPending: number; totalVariance: number; lineCount: number };
+    dateRangeType: string;
+    selectedMonth: string;
+    customStartDate: string;
+    customEndDate: string;
+}) => {
+    const [chartTab, setChartTab] = useState<'MOM_RECEIVED' | 'MOM_COMPARE' | 'SUPPLIER'>('MOM_RECEIVED');
+
+    const dateRangeLabel = useMemo(() => {
+        if (dateRangeType === 'LAST_12_MONTHS') return 'Last 12 Months';
+        if (dateRangeType === 'LAST_6_MONTHS') return 'Last 6 Months';
+        if (dateRangeType === 'RECENT') return 'Last 30 Days';
+        if (dateRangeType === 'HISTORICAL') return 'Since July 2025';
+        if (dateRangeType === 'MONTH') return selectedMonth && selectedMonth !== 'ALL' ? selectedMonth : 'All Recorded Months';
+        if (dateRangeType === 'CUSTOM') {
+            if (customStartDate && customEndDate) return `${customStartDate} to ${customEndDate}`;
+            if (customStartDate) return `From ${customStartDate}`;
+            if (customEndDate) return `Up to ${customEndDate}`;
+            return 'Custom Range';
+        }
+        return 'All Time';
+    }, [dateRangeType, selectedMonth, customStartDate, customEndDate]);
+
+    const monthlyData = useMemo(() => {
+        const buckets = new Map<string, { key: string; label: string; received: number; ordered: number; pending: number; variance: number; lineCount: number }>();
+
+        // Pre-seed consecutive calendar months for rolling 6/12 month or custom ranges so gaps display cleanly as $0
+        const now = new Date();
+        const seedMonths = (start: Date, end: Date) => {
+            const cur = new Date(start.getFullYear(), start.getMonth(), 1);
+            const limit = new Date(end.getFullYear(), end.getMonth(), 1);
+            let guard = 0;
+            while (cur <= limit && guard < 36) {
+                const y = cur.getFullYear();
+                const m = cur.getMonth() + 1;
+                const key = `${y}-${String(m).padStart(2, '0')}`;
+                const label = `${MONTH_NAMES[m - 1]} ${String(y).slice(-2)}`;
+                if (!buckets.has(key)) {
+                    buckets.set(key, { key, label, received: 0, ordered: 0, pending: 0, variance: 0, lineCount: 0 });
+                }
+                cur.setMonth(cur.getMonth() + 1);
+                guard += 1;
+            }
+        };
+
+        if (dateRangeType === 'LAST_12_MONTHS') {
+            seedMonths(new Date(now.getFullYear(), now.getMonth() - 11, 1), now);
+        } else if (dateRangeType === 'LAST_6_MONTHS') {
+            seedMonths(new Date(now.getFullYear(), now.getMonth() - 5, 1), now);
+        } else if (dateRangeType === 'CUSTOM' && customStartDate && customEndDate) {
+            const s = new Date(customStartDate + 'T00:00:00');
+            const e = new Date(customEndDate + 'T00:00:00');
+            if (!isNaN(s.getTime()) && !isNaN(e.getTime()) && s <= e) seedMonths(s, e);
+        }
+
+        rows.forEach((row) => {
+            const rawDate = row.latestDeliveryDate || row.requestDate;
+            if (!rawDate || rawDate === '-') return;
+            const d = new Date(rawDate);
+            if (isNaN(d.getTime())) return;
+            let y = d.getFullYear();
+            if (y < 100) y += 2000;
+            if (y < 2020 || y > 2100) return;
+            const m = d.getMonth() + 1;
+            const key = `${y}-${String(m).padStart(2, '0')}`;
+            const label = `${MONTH_NAMES[m - 1]} ${String(y).slice(-2)}`;
+            const entry = buckets.get(key) || { key, label, received: 0, ordered: 0, pending: 0, variance: 0, lineCount: 0 };
+            entry.received += row.receivedValue;
+            entry.ordered += row.orderedValue;
+            entry.pending += row.pendingValue;
+            entry.variance += row.varianceValue;
+            entry.lineCount += 1;
+            buckets.set(key, entry);
+        });
+
+        return Array.from(buckets.values()).sort((a, b) => a.key.localeCompare(b.key));
+    }, [rows, dateRangeType, customStartDate, customEndDate]);
+
+    const supplierChartData = useMemo(() => {
         const grouped: Record<string, { name: string; ordered: number; received: number; pending: number }> = {};
-        rows.forEach(row => {
+        rows.forEach((row) => {
             const key = row.supplier;
             grouped[key] ||= { name: key, ordered: 0, received: 0, pending: 0 };
             grouped[key].ordered += row.orderedValue;
             grouped[key].received += row.receivedValue;
             grouped[key].pending += row.pendingValue;
         });
-        return Object.values(grouped).sort((a, b) => b.ordered - a.ordered).slice(0, 10);
+        return Object.values(grouped).sort((a, b) => b.received - a.received || b.ordered - a.ordered).slice(0, 10);
     }, [rows]);
+
+    const fulfillmentPct = summary.totalOrdered > 0 ? (summary.totalReceived / summary.totalOrdered) * 100 : 0;
+    const avgMonthlyReceived = monthlyData.length > 0 ? summary.totalReceived / monthlyData.length : 0;
+    const lastMonth = monthlyData.length >= 1 ? monthlyData[monthlyData.length - 1] : null;
+    const prevMonth = monthlyData.length >= 2 ? monthlyData[monthlyData.length - 2] : null;
+    const momDeltaPct = lastMonth && prevMonth && prevMonth.received > 0
+        ? ((lastMonth.received - prevMonth.received) / prevMonth.received) * 100
+        : null;
 
     return (
         <div data-testid="reconciliation-report-visual" className="p-4 md:p-6 space-y-6">
+            {/* KPI Row — Total Received highlighted as primary metric for the selected date range */}
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-                <MetricCard label="Total Ordered" value={currency(summary.totalOrdered)} sub={`${summary.lineCount} lines reconciled`} icon={Package} color="bg-blue-600" />
-                <MetricCard label="Total Received" value={currency(summary.totalReceived)} sub="Delivered value to date" icon={CheckCircle2} color="bg-emerald-600" />
-                <MetricCard label="Pending Value" value={currency(summary.totalPending)} sub="Remaining value to be delivered" icon={AlertCircle} color="bg-orange-500" />
-                <MetricCard label="Net Variance" value={currency(summary.totalVariance)} sub="Difference (Received - Ordered)" icon={ArrowRightLeft} color={summary.totalVariance >= 0 ? 'bg-emerald-500' : 'bg-red-500'} />
+                <div className="rounded-xl ring-2 ring-emerald-500/40 dark:ring-emerald-400/30 bg-emerald-50/40 dark:bg-emerald-950/20">
+                    <MetricCard
+                        label={`Total Received (${dateRangeLabel})`}
+                        value={currency(summary.totalReceived)}
+                        sub={`${percentValue(fulfillmentPct)} of ordered · ${monthlyData.length} mo avg ${currency(avgMonthlyReceived)}`}
+                        icon={CheckCircle2}
+                        color="bg-emerald-600"
+                    />
+                </div>
+                <MetricCard
+                    label="Total Ordered"
+                    value={currency(summary.totalOrdered)}
+                    sub={`${summary.lineCount} lines · ${dateRangeLabel}`}
+                    icon={Package}
+                    color="bg-blue-600"
+                />
+                <MetricCard
+                    label="Pending Value"
+                    value={currency(summary.totalPending)}
+                    sub="Remaining undelivered spend"
+                    icon={AlertCircle}
+                    color="bg-orange-500"
+                />
+                <MetricCard
+                    label="Net Variance"
+                    value={currency(summary.totalVariance)}
+                    sub="Difference (Received - Ordered)"
+                    icon={ArrowRightLeft}
+                    color={summary.totalVariance >= 0 ? 'bg-emerald-500' : 'bg-red-500'}
+                />
             </div>
 
+            {/* Primary Month-on-Month Spend Chart */}
             <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-[#15171e] p-4">
-                <div className="flex items-center justify-between gap-3 mb-6">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
                     <div>
-                        <h3 className="text-sm font-bold text-gray-900 dark:text-white">Ordered vs. Received Value</h3>
-                        <p className="text-xs text-tertiary dark:text-gray-500 mt-1">Top 10 suppliers by ordered volume</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-sm font-bold text-gray-900 dark:text-white">
+                                {chartTab === 'MOM_RECEIVED'
+                                    ? 'Month-on-Month Received Linen Spend'
+                                    : chartTab === 'MOM_COMPARE'
+                                        ? 'Monthly Received vs. Ordered & Pending Spend'
+                                        : 'Received vs. Ordered Value by Supplier'}
+                            </h3>
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                {dateRangeLabel}
+                            </span>
+                            {chartTab === 'MOM_RECEIVED' && momDeltaPct !== null && (
+                                <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${momDeltaPct >= 0 ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'}`}>
+                                    MoM: {momDeltaPct >= 0 ? '+' : ''}{momDeltaPct.toFixed(1)}%
+                                </span>
+                            )}
+                        </div>
+                        <p className="text-xs text-tertiary dark:text-gray-500 mt-1">
+                            {chartTab === 'SUPPLIER'
+                                ? 'Top 10 suppliers ranked by Total Received spend in the selected period'
+                                : 'Chronological monthly spend across the selected sites and date range (Ex GST)'}
+                        </p>
+                    </div>
+                    <div className="inline-flex rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/60 p-0.5">
+                        {[
+                            { id: 'MOM_RECEIVED', label: 'Received MoM' },
+                            { id: 'MOM_COMPARE', label: 'Received vs Ordered' },
+                            { id: 'SUPPLIER', label: 'By Supplier' },
+                        ].map((tab) => (
+                            <button
+                                key={tab.id}
+                                type="button"
+                                onClick={() => setChartTab(tab.id as any)}
+                                className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all ${
+                                    chartTab === tab.id
+                                        ? 'bg-emerald-600 text-white shadow-xs'
+                                        : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
+                                }`}
+                            >
+                                {tab.label}
+                            </button>
+                        ))}
                     </div>
                 </div>
+
                 <div className="h-[360px] min-w-[600px]">
                     <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={chartData} margin={{ top: 20, right: 30, left: 10, bottom: 60 }}>
-                            <CartesianGrid strokeDasharray="3 3" opacity={0.1} vertical={false} />
-                            <XAxis dataKey="name" angle={-35} textAnchor="end" height={80} interval={0} tick={{ fontSize: 11, fill: '#888' }} />
-                            <YAxis tickFormatter={(value) => `$${Number(value).toLocaleString()}`} tick={{ fontSize: 11, fill: '#888' }} />
-                            <RechartsTooltip formatter={(value: number) => currency(value)} contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }} />
-                            <Legend wrapperStyle={{ paddingTop: '20px' }} />
-                            <Bar dataKey="ordered" name="Ordered Value" fill="#3b82f6" radius={[4, 4, 0, 0]} />
-                            <Bar dataKey="received" name="Received Value" fill="#10b981" radius={[4, 4, 0, 0]} />
-                        </BarChart>
+                        {chartTab === 'SUPPLIER' ? (
+                            <BarChart data={supplierChartData} margin={{ top: 20, right: 30, left: 10, bottom: 60 }}>
+                                <CartesianGrid strokeDasharray="3 3" opacity={0.1} vertical={false} />
+                                <XAxis dataKey="name" angle={-35} textAnchor="end" height={80} interval={0} tick={{ fontSize: 11, fill: '#888' }} />
+                                <YAxis tickFormatter={(value) => `$${Number(value).toLocaleString()}`} tick={{ fontSize: 11, fill: '#888' }} />
+                                <RechartsTooltip formatter={(value: number) => currency(value)} contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }} />
+                                <Legend wrapperStyle={{ paddingTop: '20px' }} />
+                                <Bar dataKey="received" name="Total Received" fill="#10b981" radius={[4, 4, 0, 0]} />
+                                <Bar dataKey="ordered" name="Total Ordered" fill="#3b82f6" radius={[4, 4, 0, 0]} />
+                                <Bar dataKey="pending" name="Pending Value" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+                            </BarChart>
+                        ) : (
+                            <BarChart data={monthlyData} margin={{ top: 20, right: 30, left: 10, bottom: 40 }}>
+                                <CartesianGrid strokeDasharray="3 3" opacity={0.1} vertical={false} />
+                                <XAxis dataKey="label" angle={-25} textAnchor="end" height={55} interval={0} tick={{ fontSize: 11, fill: '#888' }} />
+                                <YAxis tickFormatter={(value) => `$${Number(value).toLocaleString()}`} tick={{ fontSize: 11, fill: '#888' }} />
+                                <RechartsTooltip
+                                    formatter={(value: number) => currency(value)}
+                                    contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
+                                />
+                                <Legend wrapperStyle={{ paddingTop: '12px' }} />
+                                <Bar dataKey="received" name="Total Received" fill="#10b981" radius={[5, 5, 0, 0]} />
+                                {chartTab === 'MOM_COMPARE' && (
+                                    <>
+                                        <Bar dataKey="ordered" name="Total Ordered" fill="#3b82f6" radius={[5, 5, 0, 0]} />
+                                        <Bar dataKey="pending" name="Pending Value" fill="#f59e0b" radius={[5, 5, 0, 0]} />
+                                    </>
+                                )}
+                            </BarChart>
+                        )}
                     </ResponsiveContainer>
                 </div>
             </div>
@@ -2618,21 +2841,21 @@ const DeliveryReconciliationVisual = ({ rows, summary }: { rows: DeliveryReconci
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                  <div className="p-4 rounded-xl bg-orange-50 dark:bg-orange-950/20 border border-orange-100 dark:border-orange-900/30">
                      <h4 className="text-sm font-bold text-orange-900 dark:text-orange-400 flex items-center gap-2 mb-2">
-                         <AlertCircle size={16} /> Pending Fulfillment
+                         <AlertCircle size={16} /> Pending Fulfillment ({dateRangeLabel})
                      </h4>
                      <p className="text-xs text-orange-700 dark:text-orange-500/80 leading-relaxed">
-                         There is currently {currency(summary.totalPending)} in pending orders that have not yet been received. 
+                         There is currently {currency(summary.totalPending)} in pending orders within this period that have not yet been received.
                          Check the "Outstanding Deliveries" report for a detailed follow-up list.
                      </p>
                  </div>
                  <div className={`p-4 rounded-xl border ${summary.totalVariance >= 0 ? 'bg-emerald-50 dark:bg-emerald-950/20 border-emerald-100 dark:border-emerald-900/30' : 'bg-red-50 dark:bg-red-950/20 border-red-100 dark:border-red-900/30'}`}>
                      <h4 className={`text-sm font-bold flex items-center gap-2 mb-2 ${summary.totalVariance >= 0 ? 'text-emerald-900 dark:text-emerald-400' : 'text-red-900 dark:text-red-400'}`}>
-                         <ArrowRightLeft size={16} /> Variance Insight
+                         <ArrowRightLeft size={16} /> Variance Insight ({dateRangeLabel})
                      </h4>
                      <p className={`text-xs leading-relaxed ${summary.totalVariance >= 0 ? 'text-emerald-700 dark:text-emerald-500/80' : 'text-red-700 dark:text-red-500/80'}`}>
-                         {summary.totalVariance >= 0 
-                            ? `You have received ${currency(summary.totalVariance)} more than originally ordered. This may indicate over-deliveries or price increases.`
-                            : `You have a shortfall of ${currency(Math.abs(summary.totalVariance))} between ordered and received value.`}
+                         {summary.totalVariance >= 0
+                            ? `Total received exceeds ordered value by ${currency(summary.totalVariance)} in this period (over-deliveries or unit price adjustments).`
+                            : `Received spend is ${currency(Math.abs(summary.totalVariance))} below ordered value in this period.`}
                      </p>
                  </div>
             </div>
