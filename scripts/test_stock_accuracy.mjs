@@ -64,11 +64,11 @@ const simbaArrivals = XLSX.utils.aoa_to_sheet([
   ['Dec 2026', '08/12/2026', '', 'PO-1', '1149SA', 'Face Washer', 2000],
   ['Dec 2026', '27/12/2026', '', 'PO-2', '1149SA', 'Face Washer', 30000]
 ]);
-const parseSimba = async (sheets) => {
+const parseSimba = async (sheets, segment = 'Accommodation', reportDate = '07.12.2026') => {
   const workbook = XLSX.utils.book_new();
   for (const [name, sheet] of sheets) XLSX.utils.book_append_sheet(workbook, sheet, name);
   const array = XLSX.write(workbook, { type: 'array', bookType: 'xlsx' });
-  return parseStockFileEnhanced({ name: 'SPL Accommodation SOH and Stock on Order 07.12.2026.xlsx', arrayBuffer: async () => array });
+  return parseStockFileEnhanced({ name: `SPL ${segment} SOH and Stock on Order ${reportDate}.xlsx`, arrayBuffer: async () => array });
 };
 await check('Simba arrivals never become current stock and dated incoming stock is preserved', async () => {
   const result = await parseSimba([['Arrivals by Month', simbaArrivals], ['Stock Report', simbaStock]]);
@@ -81,6 +81,66 @@ await check('Simba arrivals never become current stock and dated incoming stock 
 await check('A Simba arrivals-only workbook cannot replace a current-stock snapshot', async () => {
   const result = await parseSimba([['Arrivals by Month', simbaArrivals]]);
   assert.equal(result.success, false);
+});
+
+await check('Republishing Simba Healthcare clears false stock conflicts and preserves the control', async () => {
+  const supplierId = 'simba-healthcare';
+  const healthcare = [{ id: supplierId, name: 'Simba Global - Healthcare' }];
+  const reportDate = '2030-03-11T00:00:00Z';
+  const referenceDate = '11/03/2030';
+  const blanket = 'FIXTURE-BLANKET';
+  const blanketSupplierSku = 'SIM-HEALTH-001';
+  const control = 'FIXTURE-TOWEL';
+  const controlSupplierSku = 'SIM-HEALTH-002';
+  const blanketName = 'Cotton blanket fixture';
+  const arrivalQuantities = [1800, 3600, 2400];
+  const stockSheet = XLSX.utils.aoa_to_sheet([
+    ['', 'Stock Report in Quantity'], ['', `As per ${referenceDate}`],
+    ['Division/Location', 'Stock Group Customer', 'SPL Healthcare'], [],
+    ['SKU', 'Product', 'Customer Item Description', 'Customer Stock Code', 'Range', 'Category', 'Sub Category', 'StockType', '', '', 'Carton Qty', 'SOH $ @ Sell', 'Sell $', 'SOH', 'Committed', 'Back Ordered', 'Available', '', 'Total Stock', 'Mar 2030', 'Apr 2030'],
+    [blanketSupplierSku, blanketName, blanketName, blanket, 'Theatre Linen', 'Healthcare', 'Patient Care', 'BSR', '', '', 30, '', '', 1050, 300, 0, 750, '', 7800, 1800, 6000],
+    [controlSupplierSku, 'Control towel', 'Control towel', control, 'Theatre Linen', 'Healthcare', 'Patient Care', 'BSR', '', '', 15, '', '', 510, 0, 0, 510, '', 0, 0, 0]
+  ]);
+  const arrivalsSheet = XLSX.utils.aoa_to_sheet([
+    ['Stock Arriving by Month'], [`As per ${referenceDate}`], [],
+    ['Arrival Month', 'ETA WH', 'Note', 'PO Reference', 'SKU', 'Product', 'Quantity'],
+    ['Mar 2030', '12/03/2030', '', '', blanketSupplierSku, blanketName, arrivalQuantities[0]],
+    ['Apr 2030', '10/04/2030', '', '', blanketSupplierSku, blanketName, arrivalQuantities[1]],
+    ['Apr 2030', '15/04/2030', '', '', blanketSupplierSku, blanketName, arrivalQuantities[2]]
+  ]);
+  const corrected = await parseSimba([['Stock Report', stockSheet], ['Arrivals by Month', arrivalsSheet]], 'Healthcare', '11.03.2030');
+  assert.equal(corrected.success, true);
+  assert.equal(corrected.detectedSupplier.name, 'Simba Healthcare');
+  assert.deepEqual(corrected.data.map(row => [row.supplierSku, row.customerStockCode, row.stockOnHand, row.committedQty, row.availableQty, row.cartonQty]),
+    [[blanketSupplierSku, blanket, 1050, 300, 750, 30], [controlSupplierSku, control, 510, 0, 510, 15]]);
+  assert.deepEqual(corrected.data[0].incomingStock, [{ month: '2030-03', qty: 1800 }, { month: '2030-04', qty: 6000 }]);
+
+  const clean = corrected.data.map(row => ({ ...row, supplierId, snapshotDate: reportDate }));
+  const landed = [...clean, ...arrivalQuantities.map(cartonQty => ({
+    supplierId, snapshotDate: reportDate, supplierSku: blanketSupplierSku, customerStockCode: blanketSupplierSku,
+    productName: blanketName, availableQty: 0, stockOnHand: 0, cartonQty
+  }))];
+  const mappings = clean.map(row => ({
+    productId: row.customerStockCode, supplierId, supplierSku: row.supplierSku,
+    mappingStatus: 'CONFIRMED', packConversionFactor: 1
+  }));
+  const orders = [300, 200].map((quantityOrdered, index) => ({
+    supplierId, status: 'ACTIVE', concurPoNumber: `PO-${index}`,
+    concurLinkedAt: index === 0 ? '2030-03-10T22:00:00Z' : undefined,
+    updatedAt: '2030-02-15T09:00:00Z',
+    lines: [{ itemId: blanket, quantityOrdered, quantityReceived: 0 }]
+  }));
+  const stock = (sku, snapshots, pos = orders) => calculateItemRunningStock(sku, supplierId, healthcare, mappings, snapshots, pos);
+  const before = stock(blanket, landed);
+  assert.equal(before.sourceConflict, true);
+  assert.equal(before.availableOrderQty, 0);
+  const after = stock(blanket, clean);
+  assert.deepEqual([after.sourceConflict, after.baseAvailableUnits, after.reservedUnits, after.committedUnits, after.onOrderUnits, after.availableOrderQty],
+    [false, 750, 0, 0, 500, 750]);
+  assert.equal(stock(control, landed).availableOrderQty, 510);
+  assert.deepEqual(stock(control, landed), stock(control, clean));
+  const newHold = { supplierId, status: 'APPROVED_PENDING_CONCUR_REQUEST', concurRequestNumber: 'PR-1', lines: [{ itemId: blanket, quantityOrdered: 30 }] };
+  assert.equal(stock(blanket, clean, [...orders, newHold]).availableOrderQty, 720);
 });
 
 const suppliers = [{ id: 'supplier', name: 'HOST Supplies' }, { id: 'alias', name: 'HOST Supplies Pty Ltd' }, { id: 'other', name: 'Other' }];
