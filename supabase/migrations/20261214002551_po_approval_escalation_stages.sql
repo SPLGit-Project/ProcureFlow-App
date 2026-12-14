@@ -3,8 +3,12 @@ ALTER TABLE public.po_requests
     ADD COLUMN approval_escalation_stage text
         CHECK (approval_escalation_stage IN ('INTERMEDIATE', 'FINAL')),
     ADD COLUMN approval_escalation_assignee_name text,
+    ADD COLUMN approval_pending_since timestamptz,
     ADD CONSTRAINT po_approval_escalation_stage_assignee_name_check
         CHECK ((approval_escalation_stage IS NULL) = (approval_escalation_assignee_name IS NULL));
+
+COMMENT ON COLUMN public.po_requests.approval_pending_since IS
+    'Database time of the most recent entry into pending approval. NULL on legacy rows without a recorded entry.';
 
 CREATE TABLE public.po_escalation_stage_routes (
     site_id uuid PRIMARY KEY REFERENCES public.sites(id),
@@ -112,11 +116,24 @@ DECLARE
     v_auth_id uuid := auth.uid();
 BEGIN
     IF TG_OP = 'INSERT' THEN
+        NEW.approval_pending_since := CASE WHEN NEW.status = 'PENDING_APPROVAL' THEN pg_catalog.clock_timestamp() END;
         IF NEW.approval_escalation_stage IS NOT NULL OR NEW.approval_escalation_assignee_name IS NOT NULL THEN
             RAISE EXCEPTION 'A new purchase order cannot start in an escalation stage' USING ERRCODE = '42501';
         END IF;
         RETURN NEW;
     END IF;
+
+    IF NEW.status = 'PENDING_APPROVAL' AND OLD.status IS DISTINCT FROM 'PENDING_APPROVAL'
+       AND OLD.approval_escalation_stage IS NOT NULL THEN
+        RAISE EXCEPTION 'Previously staged requests require a separate reopen workflow' USING ERRCODE = '42501';
+    END IF;
+
+    -- Client writes and same-stage edits cannot set or restart the pending clock.
+    NEW.approval_pending_since := CASE
+        WHEN NEW.status = 'PENDING_APPROVAL' AND OLD.status IS DISTINCT FROM 'PENDING_APPROVAL'
+            THEN pg_catalog.clock_timestamp()
+        ELSE OLD.approval_pending_since
+    END;
 
     IF NEW.approval_escalation_stage IS DISTINCT FROM OLD.approval_escalation_stage THEN
         IF current_user <> v_owner OR v_auth_id IS NOT NULL
@@ -208,7 +225,7 @@ BEGIN
     SELECT * INTO v_po FROM public.po_requests AS p WHERE p.id = p_po_id FOR UPDATE;
     IF NOT FOUND OR v_po.site_id IS DISTINCT FROM p_site_id OR v_po.status IS DISTINCT FROM 'PENDING_APPROVAL'
        OR v_po.escalated_at IS NOT NULL OR v_po.approval_escalation_stage = 'FINAL'
-       OR v_po.created_at IS NULL OR v_po.created_at >= v_now - interval '48 hours'
+       OR v_po.approval_pending_since IS NULL OR v_po.approval_pending_since >= v_now - interval '48 hours'
     THEN
         RETURN NULL;
     END IF;
@@ -250,7 +267,7 @@ BEGIN
         RAISE EXCEPTION 'Escalation stage approvers are not both authorized for this site' USING ERRCODE = '22023';
     END IF;
 
-    IF v_po.created_at < v_now - interval '72 hours' THEN
+    IF v_po.approval_pending_since < v_now - interval '72 hours' THEN
         v_stage := 'FINAL';
         v_recipient_id := v_route.final_approver_id;
     ELSIF v_po.approval_escalation_stage IS NULL THEN

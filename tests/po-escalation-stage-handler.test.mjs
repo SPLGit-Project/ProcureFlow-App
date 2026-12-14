@@ -24,6 +24,7 @@ const checked = (siteId, eligibleCount = 0) => ({ siteId, status: 'checked', eli
 function setup({
   configuredSites = sites, failedSite, failWorkflowRead = false, failStagedRouteRead = false,
   eligibleBySite = {}, stagedSites = [], pausedSites = [], stagedResults = {}, slaBySite = {}, legacyClaimGone = false,
+  missingClockBySite = {}, failedClockSite,
 } = {}) {
   const reads = [];
   const mutations = [];
@@ -37,8 +38,9 @@ function setup({
     return {
       from(table) {
         const filters = new Map();
+        let selectOptions;
         const query = {
-          select() { return query; },
+          select(_columns, options) { selectOptions = options; return query; },
           eq(column, value) { filters.set(column, value); return query; },
           is(column, value) { filters.set(column, value); return query; },
           lt(column, value) { filters.set(column, value); return query; },
@@ -70,16 +72,33 @@ function setup({
             }
 
             const siteId = filters.get('site_id');
-            reads.push(siteId);
-            assert.deepEqual([...filters], [
-              ['site_id', siteId], ['status', 'PENDING_APPROVAL'], ['escalated_at', null], ['created_at', filters.get('created_at')],
-              stagedSites.includes(siteId) ? ['stage-or', filters.get('stage-or')] : ['approval_escalation_stage', null],
-            ]);
-            assert.ok(Number.isFinite(new Date(filters.get('created_at')).valueOf()));
-            if (stagedSites.includes(siteId)) {
-              assert.match(filters.get('stage-or'), /^approval_escalation_stage\.is\.null,and\(approval_escalation_stage\.eq\.INTERMEDIATE,created_at\.lt\./);
+            const staged = stagedSites.includes(siteId);
+            const pendingFilters = [['site_id', siteId], ['status', 'PENDING_APPROVAL'], ['escalated_at', null]];
+            if (selectOptions?.head) {
+              assert.equal(staged, true);
+              assert.deepEqual(selectOptions, { count: 'exact', head: true });
+              assert.deepEqual([...filters], [...pendingFilters, ['approval_pending_since', null]]);
+              reads.push(siteId + ':clock');
+              return ready(siteId === failedClockSite
+                ? { count: null, error: { code: 'FIXTURE_ERROR' } }
+                : { count: missingClockBySite[siteId] ?? 0, error: null });
             }
-            if (!stagedSites.includes(siteId)) legacyCutoffs.set(siteId, filters.get('created_at'));
+
+            reads.push(siteId);
+            const clockColumn = staged ? 'approval_pending_since' : 'created_at';
+            const cutoff = filters.get(clockColumn);
+            assert.deepEqual([...filters], [
+              ...pendingFilters, [clockColumn, cutoff],
+              staged ? ['stage-or', filters.get('stage-or')] : ['approval_escalation_stage', null],
+            ]);
+            assert.ok(Number.isFinite(new Date(cutoff).valueOf()));
+            if (staged) {
+              const final = /^approval_escalation_stage\.is\.null,and\(approval_escalation_stage\.eq\.INTERMEDIATE,approval_pending_since\.lt\.(.+)\)$/.exec(filters.get('stage-or'));
+              assert.ok(final);
+              assert.equal(Date.parse(cutoff) - Date.parse(final[1]), 24 * 60 * 60 * 1000);
+            } else {
+              legacyCutoffs.set(siteId, cutoff);
+            }
             return ready(siteId === failedSite
               ? { data: null, error: { code: 'FIXTURE_ERROR' } }
               : { data: eligibleBySite[siteId] ?? [], error: null });
@@ -247,5 +266,46 @@ test('a paused site reports the hold and cannot fall through to a legacy escalat
     siteId: 'melbourne', status: 'paused',
   });
   assert.deepEqual(fixture.reads, ['workflows', 'stage-routes', ...sites.filter((id) => id !== 'melbourne')]);
+  assert.deepEqual(fixture.mutations, []);
+});
+
+test('reports legacy pending rows with unknown entry time without claiming them', async () => {
+  const fixture = setup({
+    configuredSites: ['melbourne'], stagedSites: ['melbourne'],
+    missingClockBySite: { melbourne: 2 },
+  });
+  const { status, body } = await fixture.invoke();
+  assert.equal(status, 200);
+  assert.equal(body.outcome, 'PENDING_CLOCK_RECONCILIATION_REQUIRED');
+  assert.deepEqual(body.siteReads, [{ ...checked('melbourne'), missingPendingClockCount: 2 }]);
+  assert.deepEqual(fixture.mutations, []);
+});
+
+test('unknown-clock rows remain held while an independently timed order can be claimed', async () => {
+  const fixture = setup({
+    configuredSites: ['melbourne'], stagedSites: ['melbourne'],
+    missingClockBySite: { melbourne: 1 },
+    eligibleBySite: { melbourne: [{ id: 'known-entry-order' }] },
+    stagedResults: { 'known-entry-order': 'INTERMEDIATE' },
+  });
+  const { status, body } = await fixture.invoke();
+  assert.equal(status, 200);
+  assert.equal(body.outcome, 'PENDING_CLOCK_RECONCILIATION_REQUIRED');
+  assert.equal(body.intermediateCount, 1);
+  assert.deepEqual(body.siteReads, [{ ...checked('melbourne', 1), missingPendingClockCount: 1 }]);
+  assert.deepEqual(fixture.mutations, ['known-entry-order']);
+});
+
+test('a failed pending-clock coverage read stops every claim before any writes', async () => {
+  const fixture = setup({
+    stagedSites: ['melbourne'], failedClockSite: 'melbourne',
+    eligibleBySite: { albury: [{ id: 'legacy-due-order' }] },
+  });
+  const { status, body } = await fixture.invoke();
+  assert.equal(status, 503);
+  assert.equal(body.error, 'SITE_PO_READ_FAILED');
+  assert.deepEqual(body.siteReads.find((site) => site.siteId === 'melbourne'), {
+    siteId: 'melbourne', status: 'read_failed',
+  });
   assert.deepEqual(fixture.mutations, []);
 });

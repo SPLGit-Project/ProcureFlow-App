@@ -90,7 +90,7 @@ Deno.serve(async (req) => {
     const deliveryFailures: Array<{ displayId: string; channel: string; error: string }> = [];
 
     const siteReads: Array<
-      | { siteId: string; status: "checked"; eligibleCount: number }
+      | { siteId: string; status: "checked"; eligibleCount: number; missingPendingClockCount?: number }
       | { siteId: string; status: "paused" | "read_failed" }
     > = [];
     const sitesWithWork: Array<{
@@ -112,18 +112,34 @@ Deno.serve(async (req) => {
       const slaHours = staged ? 48 : Number(wf.escalation_sla_hours) || 72;
       const cutoffIso = new Date(now.getTime() - slaHours * 60 * 60 * 1000).toISOString();
 
-      // 3. Find overdue PENDING_APPROVAL POs for this facility
+      let missingPendingClockCount: number | undefined;
+      if (staged) {
+        const { count, error: clockReadError } = await supabaseAdmin
+          .from("po_requests")
+          .select("id", { count: "exact", head: true })
+          .eq("site_id", wf.site_id)
+          .eq("status", "PENDING_APPROVAL")
+          .is("escalated_at", null)
+          .is("approval_pending_since", null);
+        if (clockReadError || typeof count !== "number") {
+          siteReads.push({ siteId: wf.site_id, status: "read_failed" });
+          continue;
+        }
+        missingPendingClockCount = count;
+      }
+
+      // Existing non-opted routes keep their configured legacy SLA.
       const candidateQuery = supabaseAdmin
         .from("po_requests")
         .select("id, display_id, site_id, total_amount, requester_id, created_at")
         .eq("site_id", wf.site_id)
         .eq("status", "PENDING_APPROVAL")
         .is("escalated_at", null)
-        .lt("created_at", cutoffIso);
+        .lt(staged ? "approval_pending_since" : "created_at", cutoffIso);
 
       const finalCutoffIso = new Date(now.getTime() - 72 * 60 * 60 * 1000).toISOString();
       const { data: overduePOs, error: poErr } = await (staged
-        ? candidateQuery.or(`approval_escalation_stage.is.null,and(approval_escalation_stage.eq.INTERMEDIATE,created_at.lt.${finalCutoffIso})`)
+        ? candidateQuery.or(`approval_escalation_stage.is.null,and(approval_escalation_stage.eq.INTERMEDIATE,approval_pending_since.lt.${finalCutoffIso})`)
         : candidateQuery.is("approval_escalation_stage", null));
 
       if (poErr || overduePOs === null) {
@@ -131,7 +147,12 @@ Deno.serve(async (req) => {
         continue;
       }
 
-      siteReads.push({ siteId: wf.site_id, status: "checked", eligibleCount: overduePOs.length });
+      siteReads.push({
+        siteId: wf.site_id,
+        status: "checked",
+        eligibleCount: overduePOs.length,
+        ...(missingPendingClockCount === undefined ? {} : { missingPendingClockCount }),
+      });
       if (overduePOs.length > 0) {
         sitesWithWork.push({ workflow: wf, slaHours, cutoffIso, staged, orders: overduePOs });
       }
@@ -442,7 +463,9 @@ Deno.serve(async (req) => {
     let outcome = "SWEEP_COMPLETE";
     if (failedClaimSites.size > 0) outcome = "PO_CLAIM_FAILED";
     else if (workflows.length === 0) outcome = "NO_ACTIVE_AUTO_WORKFLOWS";
-    else if (sitesWithWork.length === 0) outcome = "NO_ELIGIBLE_POS";
+    else if (siteReads.some((site) => site.status === "checked" && (site.missingPendingClockCount ?? 0) > 0)) {
+      outcome = "PENDING_CLOCK_RECONCILIATION_REQUIRED";
+    } else if (sitesWithWork.length === 0) outcome = "NO_ELIGIBLE_POS";
 
     return new Response(
       JSON.stringify({
