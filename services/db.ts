@@ -1972,6 +1972,20 @@ export const db = {
         }
     },
 
+    decideStagedPOApproval: async (poId: string, approved: boolean, comments?: string): Promise<{
+        status: 'APPROVED_PENDING_CONCUR_REQUEST' | 'REJECTED';
+        approved_at: string | null;
+        reservation_expires_at: string | null;
+    }> => {
+        const { data, error } = await supabase.rpc('decide_staged_po_approval_v1', {
+            p_po_id: poId,
+            p_approved: approved,
+            p_comments: comments ?? null,
+        });
+        if (error || !data) throw new Error(error?.message || 'Could not record the staged approval decision.');
+        return data;
+    },
+
     updatePOStatus: async (poId: string, status: string, extraUpdates?: Record<string, unknown>): Promise<void> => {
         const payload: Record<string, unknown> = { status, ...(extraUpdates || {}) };
         const res = await supabase

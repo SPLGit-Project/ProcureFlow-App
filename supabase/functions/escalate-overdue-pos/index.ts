@@ -8,6 +8,26 @@ const corsHeaders = {
 
 const APP_BASE_URL = "https://procureflow-app-spl.azurewebsites.net";
 
+function bearer(authorization: string | null): string | null {
+  const match = /^Bearer ([^\s]+)$/i.exec(authorization ?? "");
+  return match && match[1].length <= 16_384 ? match[1] : null;
+}
+
+async function serviceBearerMatches(
+  token: string | null,
+  expected: string,
+): Promise<boolean> {
+  if (!token || !expected) return false;
+  const sha = async (value: string) =>
+    new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)),
+    );
+  const [left, right] = await Promise.all([sha(token), sha(expected)]);
+  let mismatch = 0;
+  for (let i = 0; i < left.length; i++) mismatch |= left[i] ^ right[i];
+  return mismatch === 0;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -16,6 +36,9 @@ Deno.serve(async (req) => {
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    if (req.method !== "POST" || !await serviceBearerMatches(bearer(req.headers.get("Authorization")), serviceRoleKey)) {
+      return Response.json({ error: "NOT_AUTHORIZED" }, { status: 401, headers: corsHeaders });
+    }
     const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
 
     // 1. Load active AUTO escalation site workflows
@@ -25,33 +48,72 @@ Deno.serve(async (req) => {
       .eq("is_active", true)
       .eq("escalation_mode", "AUTO");
 
-    if (wfError) throw wfError;
+    if (wfError || workflows === null) {
+      console.error("[escalate-overdue-pos] Workflow read failed");
+      return Response.json({ success: false, error: "WORKFLOW_READ_FAILED" }, {
+        headers: corsHeaders,
+        status: 503,
+      });
+    }
 
-    // 2. Load Teams routing config for Direct Bot / COO Escalation channel
-    const { data: configs } = await supabaseAdmin
-      .from("app_config")
-      .select("key, value")
-      .in("key", ["teams_config"]);
+    const { data: stageRoutes, error: routeError } = await supabaseAdmin
+      .from("po_escalation_stage_routes")
+      .select("site_id, enabled");
+    if (routeError || stageRoutes === null) {
+      return Response.json({ success: false, error: "STAGED_ROUTE_READ_FAILED" }, {
+        headers: corsHeaders,
+        status: 503,
+      });
+    }
+    const stagedRoutes = stageRoutes.filter((route) => route.enabled);
+    const stagedSiteIds = new Set(stagedRoutes.map((route) => route.site_id));
+    const pausedSiteIds = new Set(stageRoutes.filter((route) => !route.enabled).map((route) => route.site_id));
+    const workflowBySite = new Map(workflows.map((workflow) => [workflow.site_id, workflow]));
+    if (stagedRoutes.some((route) => !workflowBySite.has(route.site_id))) {
+      return Response.json({ success: false, error: "STAGED_ROUTE_WITHOUT_ACTIVE_AUTO_WORKFLOW" }, {
+        headers: corsHeaders,
+        status: 503,
+      });
+    }
 
-    let directBotUrl = "";
-    let cooEscWebhookUrl = "";
-    for (const row of configs || []) {
-      if (row.key === "teams_config" && row.value) {
-        directBotUrl = row.value.directBotWebhookUrl || "";
-        cooEscWebhookUrl = row.value.cooEscalationWebhookUrl || "";
-      }
+    if (stagedRoutes.some((route) => workflowBySite.get(route.site_id)?.escalation_sla_hours !== 72)) {
+      return Response.json({ success: false, error: "STAGED_ROUTE_REQUIRES_72_HOUR_FINAL_SLA" }, {
+        headers: corsHeaders,
+        status: 503,
+      });
     }
 
     const now = new Date();
     const escalatedIds: string[] = [];
+    let intermediateCount = 0;
+    const failedClaimSites = new Set<string>();
     const deliveryFailures: Array<{ displayId: string; channel: string; error: string }> = [];
 
-    for (const wf of workflows || []) {
-      const slaHours = Number(wf.escalation_sla_hours) || 72;
+    const siteReads: Array<
+      | { siteId: string; status: "checked"; eligibleCount: number }
+      | { siteId: string; status: "paused" | "read_failed" }
+    > = [];
+    const sitesWithWork: Array<{
+      workflow: (typeof workflows)[number];
+      slaHours: number;
+      cutoffIso: string;
+      staged: boolean;
+      orders: Array<{ id: string; display_id: string | null; total_amount: number | null }>;
+    }> = [];
+
+    // Complete every site read before claiming any order. A failed read leaves the sweep untouched.
+    for (const wf of workflows) {
+      if (pausedSiteIds.has(wf.site_id)) {
+        siteReads.push({ siteId: wf.site_id, status: "paused" });
+        continue;
+      }
+
+      const staged = stagedSiteIds.has(wf.site_id);
+      const slaHours = staged ? 48 : Number(wf.escalation_sla_hours) || 72;
       const cutoffIso = new Date(now.getTime() - slaHours * 60 * 60 * 1000).toISOString();
 
       // 3. Find overdue PENDING_APPROVAL POs for this facility
-      const { data: overduePOs, error: poErr } = await supabaseAdmin
+      const candidateQuery = supabaseAdmin
         .from("po_requests")
         .select("id, display_id, site_id, total_amount, requester_id, created_at")
         .eq("site_id", wf.site_id)
@@ -59,9 +121,45 @@ Deno.serve(async (req) => {
         .is("escalated_at", null)
         .lt("created_at", cutoffIso);
 
-      if (poErr || !overduePOs?.length) continue;
+      const finalCutoffIso = new Date(now.getTime() - 72 * 60 * 60 * 1000).toISOString();
+      const { data: overduePOs, error: poErr } = await (staged
+        ? candidateQuery.or(`approval_escalation_stage.is.null,and(approval_escalation_stage.eq.INTERMEDIATE,created_at.lt.${finalCutoffIso})`)
+        : candidateQuery.is("approval_escalation_stage", null));
 
+      if (poErr || overduePOs === null) {
+        siteReads.push({ siteId: wf.site_id, status: "read_failed" });
+        continue;
+      }
+
+      siteReads.push({ siteId: wf.site_id, status: "checked", eligibleCount: overduePOs.length });
+      if (overduePOs.length > 0) {
+        sitesWithWork.push({ workflow: wf, slaHours, cutoffIso, staged, orders: overduePOs });
+      }
+    }
+
+    const failedSiteIds = siteReads.filter((site) => site.status === "read_failed").map((site) => site.siteId);
+    if (failedSiteIds.length > 0) {
+      console.error("[escalate-overdue-pos] PO read failed for sites:", failedSiteIds);
+      return Response.json({ success: false, error: "SITE_PO_READ_FAILED", siteReads }, {
+        headers: corsHeaders,
+        status: 503,
+      });
+    }
+
+    for (const { workflow: wf, slaHours, cutoffIso, staged, orders: overduePOs } of sitesWithWork) {
       for (const po of overduePOs) {
+        if (staged) {
+          const { data: stage, error: stageError } = await supabaseAdmin.rpc("claim_po_escalation_stage_v1", {
+            p_po_id: po.id,
+            p_site_id: wf.site_id,
+            p_checked_at: now.toISOString(),
+          });
+          if (stageError) failedClaimSites.add(wf.site_id);
+          else if (stage === "INTERMEDIATE") intermediateCount++;
+          else if (stage === "FINAL") escalatedIds.push(po.display_id || po.id);
+          continue;
+        }
+
         // 4. Atomically transition status to ESCALATED and assign to COO
         const { data: updated, error: updErr } = await supabaseAdmin
           .from("po_requests")
@@ -72,10 +170,15 @@ Deno.serve(async (req) => {
             updated_at: now.toISOString(),
           })
           .eq("id", po.id)
+          .eq("site_id", wf.site_id)
           .eq("status", "PENDING_APPROVAL")
+          .is("escalated_at", null)
+          .is("approval_escalation_stage", null)
+          .lt("created_at", cutoffIso)
           .select("id")
           .maybeSingle();
 
+        if (updErr) failedClaimSites.add(wf.site_id);
         if (updErr || !updated) continue;
 
         const displayId = po.display_id || po.id;
@@ -276,6 +379,7 @@ Deno.serve(async (req) => {
             "send-teams-notification",
             {
               body: {
+                poId: po.id,
                 recipientEmail: escalationEmail,
                 recipientName: escalationName,
                 siteId: wf.site_id,
@@ -286,7 +390,7 @@ Deno.serve(async (req) => {
             }
           );
           teamsHttpStatus = teamsData?.status || null;
-          teamsMode = teamsData?.mode || (directBotUrl ? "DIRECT_BOT" : "CHANNEL_WEBHOOK");
+          teamsMode = teamsData?.mode || "UNVERIFIED";
           if (!teamsErr && teamsData?.success) {
             teamsStatus = "DELIVERED";
           } else {
@@ -335,20 +439,28 @@ Deno.serve(async (req) => {
       }
     }
 
+    let outcome = "SWEEP_COMPLETE";
+    if (failedClaimSites.size > 0) outcome = "PO_CLAIM_FAILED";
+    else if (workflows.length === 0) outcome = "NO_ACTIVE_AUTO_WORKFLOWS";
+    else if (sitesWithWork.length === 0) outcome = "NO_ELIGIBLE_POS";
+
     return new Response(
       JSON.stringify({
-        success: true,
+        success: failedClaimSites.size === 0,
+        outcome,
+        siteReads,
+        failedClaimSiteIds: Array.from(failedClaimSites),
+        intermediateCount,
         escalatedCount: escalatedIds.length,
         escalatedIds,
         deliveryFailuresCount: deliveryFailures.length,
         checkedAt: now.toISOString(),
       }),
-      { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
+      { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: failedClaimSites.size > 0 ? 503 : 200 }
     );
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    console.error("[escalate-overdue-pos] Error:", message);
-    return new Response(JSON.stringify({ success: false, error: message }), {
+    console.error("[escalate-overdue-pos] Unexpected sweep failure", err instanceof Error ? err.name : "UnknownError");
+    return new Response(JSON.stringify({ success: false, error: "SWEEP_FAILED" }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
       status: 500,
     });
