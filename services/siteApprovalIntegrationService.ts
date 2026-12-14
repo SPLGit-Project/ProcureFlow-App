@@ -121,6 +121,85 @@ export class SupabaseWorkflowStorageAdapter {
     return [];
   }
 
+  async readPersistedWorkflows(): Promise<SiteApprovalWorkflow[]> {
+    const sb = await getSupabaseClient();
+    if (!sb) throw new Error('The workflow database is unavailable.');
+
+    const { data, error } = await sb
+      .from('site_approval_workflows')
+      .select('*')
+      .order('site_name', { ascending: true });
+    if (error || !Array.isArray(data)) throw new Error('Could not load the saved site approval workflows.');
+    return data as SiteApprovalWorkflow[];
+  }
+
+  async updatePersistedWorkflow(workflow: SiteApprovalWorkflow, actorName: string): Promise<SiteApprovalWorkflow> {
+    const sb = await getSupabaseClient();
+    if (!sb) throw new Error('The workflow database is unavailable.');
+    if (!isValidUuid(workflow.site_id) || !isValidUuid(workflow.approval_manager_id)) {
+      throw new Error('Select a valid site approval manager.');
+    }
+
+    const { data: manager, error: profileError } = await sb
+      .from('users')
+      .select('id,name,email,entra_oid,status,site_ids,auth_user_id,role_id')
+      .eq('id', workflow.approval_manager_id)
+      .maybeSingle();
+    if (profileError || !manager || manager.status !== 'APPROVED' || !manager.name?.trim()
+      || !manager.email?.trim() || !isValidUuid(manager.auth_user_id)
+      || !manager.site_ids?.includes(workflow.site_id)) {
+      throw new Error('The selected manager must be an approved user linked to this site.');
+    }
+
+    const { data: assignedRoles, error: assignmentError } = await sb
+      .from('user_roles')
+      .select('role_id')
+      .eq('user_id', manager.id);
+    if (assignmentError || !Array.isArray(assignedRoles)) {
+      throw new Error('Could not verify the selected manager’s roles.');
+    }
+    const roleIds = [...new Set<string>([
+      manager.role_id,
+      ...assignedRoles.map((assignment: { role_id: string }) => assignment.role_id),
+    ].filter(Boolean))];
+    if (roleIds.length === 0) throw new Error('The selected manager cannot approve purchase requests.');
+
+    const { data: roleRows, error: roleError } = await sb
+      .from('roles')
+      .select('id,permissions')
+      .in('id', roleIds);
+    if (roleError || !Array.isArray(roleRows)) {
+      throw new Error('Could not verify the selected manager’s approval permission.');
+    }
+    if (!roleRows.some((role: { permissions?: string[] }) => role.permissions?.includes('approve_requests'))) {
+      throw new Error('The selected manager cannot approve purchase requests.');
+    }
+
+    const managerEntraId = manager.entra_oid ?? null;
+    const { data, error } = await sb
+      .from('site_approval_workflows')
+      .update({
+        approval_manager_id: manager.id,
+        approval_manager_name: manager.name,
+        approval_manager_email: manager.email,
+        approval_manager_entra_id: managerEntraId,
+        updated_at: new Date().toISOString(),
+        updated_by: actorName,
+      })
+      .eq('site_id', workflow.site_id)
+      .eq('updated_at', workflow.updated_at)
+      .select('*')
+      .maybeSingle();
+
+    if (error) throw new Error('The site approval workflow could not be saved. Verify your access and try again.');
+    if (!data || data.site_id !== workflow.site_id || data.approval_manager_id !== manager.id
+      || data.approval_manager_name !== manager.name || data.approval_manager_email !== manager.email
+      || data.approval_manager_entra_id !== managerEntraId) {
+      throw new Error('No saved change was confirmed. Reload the workflow and verify your access before trying again.');
+    }
+    return data as SiteApprovalWorkflow;
+  }
+
   async saveWorkflow(workflow: SiteApprovalWorkflow, actorName = 'Admin'): Promise<SiteApprovalWorkflow> {
     const isDbReady = await this.checkTableAvailability();
     const sb = await getSupabaseClient();
@@ -529,17 +608,34 @@ export class SiteApprovalIntegrationService {
     },
   });
 
+  async getPersistedWorkflows(): Promise<SiteApprovalWorkflow[]> {
+    const workflows = await this.workflowStorage.readPersistedWorkflows();
+    siteApprovalWorkflowService.cachePersistedWorkflows(workflows);
+    return workflows;
+  }
+
+  async savePersistedWorkflow(workflow: SiteApprovalWorkflow, actorName: string): Promise<SiteApprovalWorkflow[]> {
+    const saved = await this.workflowStorage.updatePersistedWorkflow(workflow, actorName);
+    const workflows = await this.getPersistedWorkflows().catch(() => {
+      throw new Error('The save was returned, but it could not be confirmed by reloading. Reload the workflow before trying again.');
+    });
+    const confirmed = workflows.find(row => row.site_id === saved.site_id);
+    if (!confirmed || confirmed.approval_manager_id !== saved.approval_manager_id
+      || confirmed.approval_manager_name !== saved.approval_manager_name
+      || confirmed.approval_manager_email !== saved.approval_manager_email
+      || confirmed.approval_manager_entra_id !== saved.approval_manager_entra_id) {
+      throw new Error('The saved workflow could not be confirmed. Reload the workflow before trying again.');
+    }
+    return workflows;
+  }
+
   async getLiveWorkflows(): Promise<SiteApprovalWorkflow[]> {
     try {
       const dbReady = await this.workflowStorage.checkTableAvailability();
       if (dbReady) {
         const workflows = await this.workflowStorage.getWorkflows();
         if (workflows.length > 0) {
-          for (const wf of workflows) {
-            try {
-              await siteApprovalWorkflowService.saveSiteWorkflow(wf, wf.updated_by || 'Supabase Sync');
-            } catch {}
-          }
+          siteApprovalWorkflowService.cachePersistedWorkflows(workflows);
           return workflows;
         }
       }
