@@ -4,23 +4,88 @@ ALTER TABLE public.po_requests
         CHECK (approval_escalation_stage IN ('INTERMEDIATE', 'FINAL')),
     ADD COLUMN approval_escalation_assignee_name text,
     ADD COLUMN approval_pending_since timestamptz,
+    ADD COLUMN approval_escalation_enabled_at timestamptz,
     ADD CONSTRAINT po_approval_escalation_stage_assignee_name_check
         CHECK ((approval_escalation_stage IS NULL) = (approval_escalation_assignee_name IS NULL));
 
 COMMENT ON COLUMN public.po_requests.approval_pending_since IS
     'Database time of the most recent entry into pending approval. NULL on legacy rows without a recorded entry.';
 
+COMMENT ON COLUMN public.po_requests.approval_escalation_enabled_at IS
+    'Activation of the enabled site route visible when this request entered pending approval. NULL for held requests.';
+
 CREATE TABLE public.po_escalation_stage_routes (
     site_id uuid PRIMARY KEY REFERENCES public.sites(id),
     intermediate_approver_id uuid NOT NULL REFERENCES public.users(id),
     final_approver_id uuid NOT NULL REFERENCES public.users(id),
     enabled boolean NOT NULL DEFAULT false,
+    enabled_at timestamptz,
+    CHECK (NOT enabled OR enabled_at IS NOT NULL),
     CHECK (intermediate_approver_id <> final_approver_id)
 );
 
 ALTER TABLE public.po_escalation_stage_routes ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.po_escalation_stage_routes FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT ON public.po_escalation_stage_routes TO service_role;
+
+CREATE FUNCTION public.stamp_po_escalation_route_activation_v1()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $function$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.enabled_at := CASE WHEN NEW.enabled THEN pg_catalog.clock_timestamp() END;
+    ELSIF NEW.enabled AND NOT OLD.enabled THEN
+        NEW.enabled_at := greatest(pg_catalog.clock_timestamp(), OLD.enabled_at + interval '1 microsecond');
+    ELSE
+        NEW.enabled_at := OLD.enabled_at;
+    END IF;
+    RETURN NEW;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.stamp_po_escalation_route_activation_v1() FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE TRIGGER stamp_po_escalation_route_activation_v1
+    BEFORE INSERT OR UPDATE ON public.po_escalation_stage_routes
+    FOR EACH ROW EXECUTE FUNCTION public.stamp_po_escalation_route_activation_v1();
+
+-- Read only the site's enabled route from the pending-entry statement's snapshot.
+-- The activation timestamp alone could admit orders written during an uncommitted enable.
+CREATE FUNCTION public.capture_po_approval_entry_v1()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+BEGIN
+    IF NEW.status = 'PENDING_APPROVAL'
+       AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'PENDING_APPROVAL')
+    THEN
+        NEW.approval_pending_since := pg_catalog.clock_timestamp();
+        SELECT r.enabled_at INTO NEW.approval_escalation_enabled_at
+        FROM public.po_escalation_stage_routes AS r
+        WHERE r.site_id = NEW.site_id AND r.enabled
+          AND r.enabled_at <= NEW.approval_pending_since;
+    ELSIF TG_OP = 'INSERT' THEN
+        NEW.approval_pending_since := NULL;
+        NEW.approval_escalation_enabled_at := NULL;
+    ELSE
+        NEW.approval_pending_since := OLD.approval_pending_since;
+        NEW.approval_escalation_enabled_at := CASE
+            WHEN NEW.site_id IS NOT DISTINCT FROM OLD.site_id THEN OLD.approval_escalation_enabled_at
+        END;
+    END IF;
+    RETURN NEW;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.capture_po_approval_entry_v1() FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE TRIGGER capture_po_approval_entry_v1
+    BEFORE INSERT OR UPDATE ON public.po_requests
+    FOR EACH ROW EXECUTE FUNCTION public.capture_po_approval_entry_v1();
 
 -- This row records the true actor and authorizes only the corresponding
 -- transition in the same transaction through the write guard below.
@@ -116,7 +181,6 @@ DECLARE
     v_auth_id uuid := auth.uid();
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        NEW.approval_pending_since := CASE WHEN NEW.status = 'PENDING_APPROVAL' THEN pg_catalog.clock_timestamp() END;
         IF NEW.approval_escalation_stage IS NOT NULL OR NEW.approval_escalation_assignee_name IS NOT NULL THEN
             RAISE EXCEPTION 'A new purchase order cannot start in an escalation stage' USING ERRCODE = '42501';
         END IF;
@@ -127,13 +191,6 @@ BEGIN
        AND OLD.approval_escalation_stage IS NOT NULL THEN
         RAISE EXCEPTION 'Previously staged requests require a separate reopen workflow' USING ERRCODE = '42501';
     END IF;
-
-    -- Client writes and same-stage edits cannot set or restart the pending clock.
-    NEW.approval_pending_since := CASE
-        WHEN NEW.status = 'PENDING_APPROVAL' AND OLD.status IS DISTINCT FROM 'PENDING_APPROVAL'
-            THEN pg_catalog.clock_timestamp()
-        ELSE OLD.approval_pending_since
-    END;
 
     IF NEW.approval_escalation_stage IS DISTINCT FROM OLD.approval_escalation_stage THEN
         IF current_user <> v_owner OR v_auth_id IS NOT NULL
@@ -235,7 +292,15 @@ BEGIN
     WHERE r.site_id = p_site_id AND r.enabled
     FOR SHARE;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'Escalation stage route is disabled' USING ERRCODE = '22023';
+        RAISE EXCEPTION 'Escalation stage route is disabled or missing' USING ERRCODE = '22023';
+    END IF;
+
+    -- Recheck the active admission epoch after locking the route. Pausing and
+    -- re-enabling a route holds work admitted by the preceding activation.
+    IF v_route.enabled_at IS NULL OR v_po.approval_pending_since < v_route.enabled_at
+       OR v_po.approval_escalation_enabled_at IS DISTINCT FROM v_route.enabled_at
+    THEN
+        RETURN NULL;
     END IF;
 
     SELECT * INTO v_workflow

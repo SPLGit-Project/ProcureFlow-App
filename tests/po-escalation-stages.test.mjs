@@ -29,6 +29,7 @@ const order = (id) => '30000000-0000-4000-8000-' + String(id).padStart(12, '0');
 const now = new Date('2025-01-10T00:00:00Z');
 const later = new Date(now.valueOf() + 25 * 60 * 60 * 1000);
 const hour = 60 * 60 * 1000;
+const enabledAt = new Date(now.valueOf() - 30 * 24 * hour);
 
 const requester = 1;
 const manager = 2;
@@ -144,15 +145,24 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
     INSERT INTO public.po_escalation_stage_routes (site_id, intermediate_approver_id, final_approver_id, enabled)
     VALUES ($1, $3, $4, true), ($2, $3, $4, DEFAULT)
   `, [site, disabledSite, user(intermediate), user(final)]);
+  await seedRouteActivation(db, site, enabledAt);
   return db;
+}
+
+async function seedRouteActivation(db, orderSite, activation) {
+  await db.transaction(async tx => {
+    await tx.exec('ALTER TABLE public.po_escalation_stage_routes DISABLE TRIGGER stamp_po_escalation_route_activation_v1');
+    await tx.query('UPDATE public.po_escalation_stage_routes SET enabled_at = $2 WHERE site_id = $1', [orderSite, activation.toISOString()]);
+    await tx.exec('ALTER TABLE public.po_escalation_stage_routes ENABLE TRIGGER stamp_po_escalation_route_activation_v1');
+  });
 }
 
 async function seedPendingClock(db, id, pendingSince) {
   await db.transaction(async tx => {
     // Age only a known synthetic timer. All other writes use the live migration trigger.
-    await tx.exec('ALTER TABLE public.po_requests DISABLE TRIGGER guard_po_escalation_stage_write_v1');
+    await tx.exec('ALTER TABLE public.po_requests DISABLE TRIGGER capture_po_approval_entry_v1');
     await tx.query('UPDATE public.po_requests SET approval_pending_since = $2 WHERE id = $1', [order(id), pendingSince.toISOString()]);
-    await tx.exec('ALTER TABLE public.po_requests ENABLE TRIGGER guard_po_escalation_stage_write_v1');
+    await tx.exec('ALTER TABLE public.po_requests ENABLE TRIGGER capture_po_approval_entry_v1');
   });
 }
 
@@ -203,7 +213,7 @@ async function decide(db, id, actor, approved) {
 
 async function readPendingOrder(db, id) {
   const { rows } = await db.query(`
-    SELECT status, created_at, approval_pending_since, approval_escalation_stage,
+    SELECT status, created_at, approval_pending_since, approval_escalation_enabled_at, approval_escalation_stage,
            assigned_approver_id, statement_timestamp() AS server_time
     FROM public.po_requests WHERE id = $1
   `, [order(id)]);
@@ -265,11 +275,13 @@ test('direct pending entry and genuine unstaged re-entry stamp the server time w
 
   await seedPendingClock(db, id, now);
   await db.query(`
-    UPDATE public.po_requests SET status = 'PENDING_APPROVAL', total_amount = 80, approval_pending_since = $2
+    UPDATE public.po_requests SET status = 'PENDING_APPROVAL', total_amount = 80,
+      approval_pending_since = $2, approval_escalation_enabled_at = $2
     WHERE id = $1
   `, [order(id), new Date(now.valueOf() - hour).toISOString()]);
   const edited = await readPendingOrder(db, id);
   assert.equal(new Date(edited.approval_pending_since).toISOString(), now.toISOString());
+  assert.equal(new Date(edited.approval_escalation_enabled_at).toISOString(), enabledAt.toISOString());
 
   await db.query("UPDATE public.po_requests SET status = 'CANCELLED' WHERE id = $1", [order(id)]);
   const cancelled = await readPendingOrder(db, id);
@@ -292,6 +304,77 @@ test('an unstamped pre-migration pending order keeps its unknown clock and produ
   assert.equal((await readPendingOrder(db, id)).status, 'PENDING_APPROVAL');
   const notices = await db.query('SELECT channel FROM public.po_escalation_stage_notices WHERE po_id = $1', [order(id)]);
   assert.deepEqual(notices.rows, []);
+});
+
+test('the route admits only pending entries from its visible activation and enforces the time floor', async t => {
+  const db = await fixture(t);
+  await addOrder(db, 87, 100, { orderSite: disabledSite, useServerPendingClock: true });
+  const preEnable = await readPendingOrder(db, 87);
+  assert.equal(preEnable.approval_escalation_enabled_at, null);
+
+  const { rows: [activated] } = await db.query(`
+    UPDATE public.po_escalation_stage_routes SET enabled = true, enabled_at = $2
+    WHERE site_id = $1 RETURNING enabled_at
+  `, [disabledSite, enabledAt.toISOString()]);
+  assert.notEqual(new Date(activated.enabled_at).toISOString(), enabledAt.toISOString());
+  assert.ok(new Date(activated.enabled_at) >= new Date(preEnable.approval_pending_since));
+
+  await seedRouteActivation(db, disabledSite, enabledAt);
+  await seedPendingClock(db, 87, new Date(now.valueOf() - 73 * hour));
+  assert.equal(await claim(db, 87, now, disabledSite), null);
+
+  await addOrder(db, 88, 100, { orderSite: disabledSite });
+  await seedPendingClock(db, 88, new Date(enabledAt.valueOf() - 1));
+  assert.equal(await claim(db, 88, now, disabledSite), null);
+
+  await addOrder(db, 89, 100, { orderSite: disabledSite });
+  await seedPendingClock(db, 89, enabledAt);
+  const at48 = new Date(enabledAt.valueOf() + 48 * hour);
+  assert.equal(await claim(db, 89, at48, disabledSite), null);
+  assert.equal(await claim(db, 89, new Date(at48.valueOf() + 1), disabledSite), 'INTERMEDIATE');
+
+  const { rows } = await db.query('SELECT po_id FROM public.po_escalation_stage_notices');
+  assert.deepEqual(rows, Array.from({ length: 3 }, () => ({ po_id: order(89) })));
+});
+
+test('reactivation holds the previous epoch without revoking the current stage assignee', async t => {
+  const db = await fixture(t);
+  await addOrder(db, 90, 49);
+  await addOrder(db, 91, 96);
+  assert.equal(await claim(db, 90), 'INTERMEDIATE');
+  const prior = await readPendingOrder(db, 90);
+  await db.query('UPDATE public.po_escalation_stage_routes SET enabled = false WHERE site_id = $1', [site]);
+  await assert.rejects(claim(db, 90, later), /route is disabled/i);
+  const { rows: [reactivated] } = await db.query(`
+    UPDATE public.po_escalation_stage_routes SET enabled = true WHERE site_id = $1 RETURNING enabled_at
+  `, [site]);
+  assert.ok(new Date(reactivated.enabled_at) > new Date(prior.approval_escalation_enabled_at));
+
+  const newEpoch = new Date(now.valueOf() - 7 * 24 * hour);
+  await seedRouteActivation(db, site, newEpoch);
+  assert.equal(await claim(db, 90, later), null);
+  assert.equal(await claim(db, 91), null);
+  const held = await readPendingOrder(db, 90);
+  assert.equal(held.assigned_approver_id, user(intermediate));
+  assert.deepEqual(held.approval_escalation_enabled_at, prior.approval_escalation_enabled_at);
+  assert.equal((await decide(db, 90, intermediate, true)).status, 'APPROVED_PENDING_CONCUR_REQUEST');
+
+  await addOrder(db, 92, 49);
+  assert.equal(await claim(db, 92), 'INTERMEDIATE');
+  assert.equal(await claim(db, 92, later), 'FINAL');
+  assert.equal(await claim(db, 92, later), null);
+});
+
+test('a continuously pending request cannot carry its activation through a site move', async t => {
+  const db = await fixture(t);
+  await addOrder(db, 93, 73);
+  const prior = await readPendingOrder(db, 93);
+  await db.query('UPDATE public.po_requests SET site_id = $2 WHERE id = $1', [order(93), disabledSite]);
+  await db.query('UPDATE public.po_requests SET site_id = $2 WHERE id = $1', [order(93), site]);
+  const settled = await readPendingOrder(db, 93);
+  assert.deepEqual(settled.approval_pending_since, prior.approval_pending_since);
+  assert.equal(settled.approval_escalation_enabled_at, null);
+  assert.equal(await claim(db, 93), null);
 });
 
 test('the same pending clock sets strict 48-hour and 72-hour boundaries even on an older order', async t => {
