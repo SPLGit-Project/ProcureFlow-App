@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import PageHeader from './PageHeader';
 import { generateItemCode } from '../utils/itemNameGenerator';
+import { groupCatalogueItems, type CatalogueSupplierLink } from '../utils/itemCatalogueSupplierGroups.ts';
+import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
@@ -20,6 +22,7 @@ import { Item, ItemPriceOption } from '../types.ts';
 
 interface ItemRow {
   id: string;
+  supplier_id: string | null;
   sku: string;
   name: string;
   short_name: string | null;
@@ -300,6 +303,27 @@ function doesItemMatchSearch(item: ItemRow, rawQuery: string): boolean {
 }
 
 type TabType = 'all' | 'workflow' | 'legacy';
+type SupplierLinks = { status: 'loading' | 'error' } | { status: 'ready'; links: CatalogueSupplierLink[] };
+
+async function loadConfirmedSupplierLinks(signal: AbortSignal): Promise<CatalogueSupplierLink[]> {
+  const links: CatalogueSupplierLink[] = [];
+  let lastId: string | undefined;
+  while (!signal.aborted) {
+    let query = supabase.from('supplier_product_map')
+      .select('id, product_id, supplier_id')
+      .eq('mapping_status', 'CONFIRMED')
+      .order('id')
+      .limit(500)
+      .abortSignal(signal);
+    if (lastId) query = query.gt('id', lastId);
+    const { data, error } = await query;
+    if (error) throw error;
+    if (!data?.length) break;
+    links.push(...data);
+    lastId = data[data.length - 1].id;
+  }
+  return links;
+}
 
 // ── Stat card ──────────────────────────────────────────────────────────────────
 
@@ -343,6 +367,7 @@ export default function ItemCatalogue() {
     upsertAttributeOption,
     items: contextItems,
     currentUser,
+    isLoadingData,
   } = useApp();
   const { success, error: showError } = useToast();
 
@@ -351,6 +376,9 @@ export default function ItemCatalogue() {
   const [workflowItemIds, setWorkflowItemIds] = useState<Set<string>>(new Set());
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [groupBySupplier, setGroupBySupplier] = useState(false);
+  const [supplierLinks, setSupplierLinks] = useState<SupplierLinks>({ status: 'loading' });
+  const [supplierLinksRetry, setSupplierLinksRetry] = useState(0);
 
   // ── Filters & tabs ────────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState<TabType>('all');
@@ -397,13 +425,14 @@ export default function ItemCatalogue() {
         const { data, error } = await supabase
           .from('items')
           .select(
-            'id, sku, name, short_name, category, sub_category, ' +
+            'id, supplier_id, sku, name, short_name, category, sub_category, ' +
             'item_pool, item_catalog, item_type, item_colour, item_material, ' +
             'item_size, item_weight, rfid_flag, cog_flag, active_flag, ' +
             'sap_item_code_raw, range_name, specs, created_at, ' +
             'unit_price, uom, upq, min_level, max_level'
           )
           .order('name')
+          .order('id')
           .range(from, from + step - 1);
         if (error) throw error;
         if (!data || data.length === 0) break;
@@ -432,6 +461,21 @@ export default function ItemCatalogue() {
   }, [showError]);
 
   useEffect(() => { loadData(); }, [loadData]);
+
+  useEffect(() => {
+    if (!groupBySupplier || isLoading) return;
+    const controller = new AbortController();
+    setSupplierLinks({ status: 'loading' });
+    loadConfirmedSupplierLinks(controller.signal).then(
+      links => {
+        if (!controller.signal.aborted) setSupplierLinks({ status: 'ready', links });
+      },
+      () => {
+        if (!controller.signal.aborted) setSupplierLinks({ status: 'error' });
+      },
+    );
+    return () => controller.abort();
+  }, [currentUser?.id, groupBySupplier, isLoading, items, supplierLinksRetry]);
 
   // ── Derived filter options (from full unfiltered list) ────────────────────
 
@@ -519,6 +563,14 @@ export default function ItemCatalogue() {
     filterPool, filterCatalog, filterCategory, filterMaterial, filterColour,
     filterRfid, filterMinPrice, filterMaxPrice, filterMinGsm, filterMaxGsm,
   ]);
+
+  const supplierGroups = useMemo(() => (
+    groupBySupplier && !isLoadingData && supplierLinks.status === 'ready'
+      ? groupCatalogueItems(filtered, supplierLinks.links, getCanonicalSupplierMap(suppliers))
+      : null
+  ), [filtered, groupBySupplier, isLoadingData, supplierLinks, suppliers]);
+  const catalogueSections = supplierGroups?.groups ?? [{ id: 'flat', name: null, items: filtered }];
+  const visibleItemCount = supplierGroups?.uniqueItemCount ?? filtered.length;
 
   const hasSubFilters = !!(
     search || filterPool || filterCatalog || filterCategory ||
@@ -1023,15 +1075,36 @@ export default function ItemCatalogue() {
         <div className="px-6 py-4 border-b border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-white/5 flex items-center gap-3 flex-wrap">
           <Package size={16} className="text-[var(--color-brand)]" />
           <span className="font-bold text-gray-800 dark:text-white text-sm">
-            {isLoading ? '—' : `${filtered.length.toLocaleString()} item${filtered.length !== 1 ? 's' : ''}`}
+            {isLoading ? '—' : `${visibleItemCount.toLocaleString()} item${visibleItemCount !== 1 ? 's' : ''}`}
           </span>
           {hasSubFilters && !isLoading && (
             <span className="text-xs text-gray-400">— filtered from {baseSet.length.toLocaleString()}</span>
           )}
+          <div role="group" aria-label="Catalogue layout" className="flex flex-wrap gap-1 rounded-xl border border-gray-200 bg-white p-1 dark:border-gray-700 dark:bg-nocturne">
+            {[{ label: 'Flat list', grouped: false }, { label: 'By supplier', grouped: true }].map(({ label, grouped }) => (
+              <button
+                key={label}
+                type="button"
+                aria-pressed={groupBySupplier === grouped}
+                onClick={() => {
+                  if (grouped && !groupBySupplier) setSupplierLinks({ status: 'loading' });
+                  setGroupBySupplier(grouped);
+                }}
+                className="rounded-lg px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 aria-pressed:bg-gray-900 aria-pressed:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-800 dark:text-gray-200 dark:hover:bg-white/10 dark:aria-pressed:bg-gray-100 dark:aria-pressed:text-gray-900 dark:focus-visible:outline-white"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {activeTab !== 'workflow' && !isLoading && (
             <span className="ml-auto text-[10px] text-gray-400">
               MD codes for legacy items are proposals only — computed client-side, not written to the database
             </span>
+          )}
+          {supplierGroups?.hasOverlappingGroups && (
+            <p className="basis-full text-xs text-gray-600 dark:text-gray-300">
+              Items may appear under multiple suppliers. The total counts each item once.
+            </p>
           )}
         </div>
 
@@ -1059,99 +1132,128 @@ export default function ItemCatalogue() {
               </button>
             )}
           </div>
+        ) : groupBySupplier && (isLoadingData || supplierLinks.status !== 'ready') ? (
+          <div className="px-6 py-8 text-sm text-gray-600 dark:text-gray-300">
+            {isLoadingData || supplierLinks.status === 'loading' ? (
+              <p role="status">Loading supplier groups…</p>
+            ) : (
+              <>
+                <p role="alert">Supplier groups could not be loaded.</p>
+                <button
+                  type="button"
+                  className="mt-2 rounded-lg border border-gray-300 px-3 py-2 font-semibold text-gray-800 hover:bg-gray-100 focus-visible:outline-2 focus-visible:outline-offset-2 dark:border-gray-600 dark:text-white dark:hover:bg-white/10"
+                  onClick={() => setSupplierLinksRetry(retry => retry + 1)}
+                >
+                  Retry supplier groups
+                </button>
+              </>
+            )}
+          </div>
         ) : (
           <div className="overflow-auto max-h-[60vh]">
             {/* Mobile Card View */}
             <div className="md:hidden divide-y divide-gray-100 dark:divide-gray-800">
-              {filtered.map(item => {
-                const isWorkflow = workflowItemIds.has(item.id);
-                const proposedCode = getProposedMdCode(item);
-                const displayWeight = getDisplayWeight(item);
-                const attrs = [item.item_size, item.item_colour, item.item_material].filter(Boolean).join(' · ');
-                const isInactive = item.active_flag === false;
-
-                return (
-                  <div
-                    key={item.id}
-                    className={`p-4 space-y-2.5 transition-colors ${
-                      isInactive ? 'opacity-60 bg-gray-50/50 dark:bg-black/20' : 'bg-white dark:bg-nocturne'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <h4 className="font-bold text-gray-900 dark:text-white text-sm leading-snug truncate" title={item.name}>
-                          {item.name}
-                        </h4>
-                        {item.category && (
-                          <p className="text-[10px] text-gray-400 mt-0.5 truncate">{item.category}</p>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setEditingItem(item)}
-                          title="Edit item"
-                          className="p-2 rounded-xl text-gray-500 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/10 transition-colors"
-                        >
-                          <Edit2 size={16} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAuditItem(item)}
-                          title="View audit history"
-                          className="p-2 rounded-xl text-gray-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 transition-colors"
-                        >
-                          <History size={16} />
-                        </button>
-                        {!isInactive ? (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmArchive(item)}
-                            title="Archive item"
-                            className="p-2 rounded-xl text-gray-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
-                          >
-                            <Archive size={16} />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmReactivate(item)}
-                            title="Restore item"
-                            className="p-2 rounded-xl text-gray-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 transition-colors"
-                          >
-                            <RefreshCw size={16} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-mono font-bold text-[11px] bg-gray-100 dark:bg-white/5 px-2 py-0.5 rounded text-gray-700 dark:text-gray-300">
-                        {isWorkflow ? proposedCode : (item.sap_item_code_raw || item.sku || proposedCode)}
+              {catalogueSections.map(section => (
+                <div key={section.id} className="divide-y divide-gray-100 dark:divide-gray-800">
+                  {section.name && (
+                    <h3 className="flex flex-wrap items-baseline gap-x-2 bg-gray-50 px-4 py-3 text-sm font-semibold text-gray-800 dark:bg-white/5 dark:text-gray-100">
+                      {section.name}
+                      <span className="text-xs font-normal text-gray-600 dark:text-gray-300">
+                        {section.items.length.toLocaleString()} {section.items.length === 1 ? 'item' : 'items'}
                       </span>
-                      {item.item_pool && (
-                        <span className="text-[11px] text-gray-500 font-medium">
-                          Pool: {item.item_pool}
-                        </span>
-                      )}
-                      {item.rfid_flag && (
-                        <span className="inline-flex items-center gap-0.5 text-[9px] font-black uppercase tracking-wider text-teal-600 dark:text-teal-400 bg-teal-50 dark:bg-teal-950/40 px-1.5 py-0.5 rounded">
-                          <Cpu size={10} /> RFID
-                        </span>
-                      )}
-                    </div>
+                    </h3>
+                  )}
+                  {section.items.map(item => {
+                    const isWorkflow = workflowItemIds.has(item.id);
+                    const proposedCode = getProposedMdCode(item);
+                    const displayWeight = getDisplayWeight(item);
+                    const attrs = [item.item_size, item.item_colour, item.item_material].filter(Boolean).join(' · ');
+                    const isInactive = item.active_flag === false;
 
-                    <div className="flex items-center justify-between pt-1 border-t border-gray-100 dark:border-gray-800 text-xs">
-                      <span className="text-gray-500 truncate max-w-[200px]">
-                        {attrs || displayWeight || 'Standard specs'}
-                      </span>
-                      <div className="shrink-0">
-                        <SmartPriceCell item={item} />
+                    return (
+                      <div
+                        key={item.id}
+                        className={`p-4 space-y-2.5 transition-colors ${
+                          isInactive ? 'opacity-60 bg-gray-50/50 dark:bg-black/20' : 'bg-white dark:bg-nocturne'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <h4 className="font-bold text-gray-900 dark:text-white text-sm leading-snug truncate" title={item.name}>
+                              {item.name}
+                            </h4>
+                            {item.category && (
+                              <p className="text-[10px] text-gray-400 mt-0.5 truncate">{item.category}</p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setEditingItem(item)}
+                              title="Edit item"
+                              className="p-2 rounded-xl text-gray-500 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/10 transition-colors"
+                            >
+                              <Edit2 size={16} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAuditItem(item)}
+                              title="View audit history"
+                              className="p-2 rounded-xl text-gray-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 transition-colors"
+                            >
+                              <History size={16} />
+                            </button>
+                            {!isInactive ? (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmArchive(item)}
+                                title="Archive item"
+                                className="p-2 rounded-xl text-gray-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
+                              >
+                                <Archive size={16} />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmReactivate(item)}
+                                title="Restore item"
+                                className="p-2 rounded-xl text-gray-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 transition-colors"
+                              >
+                                <RefreshCw size={16} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-mono font-bold text-[11px] bg-gray-100 dark:bg-white/5 px-2 py-0.5 rounded text-gray-700 dark:text-gray-300">
+                            {isWorkflow ? proposedCode : (item.sap_item_code_raw || item.sku || proposedCode)}
+                          </span>
+                          {item.item_pool && (
+                            <span className="text-[11px] text-gray-500 font-medium">
+                              Pool: {item.item_pool}
+                            </span>
+                          )}
+                          {item.rfid_flag && (
+                            <span className="inline-flex items-center gap-0.5 text-[9px] font-black uppercase tracking-wider text-teal-600 dark:text-teal-400 bg-teal-50 dark:bg-teal-950/40 px-1.5 py-0.5 rounded">
+                              <Cpu size={10} /> RFID
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1 border-t border-gray-100 dark:border-gray-800 text-xs">
+                          <span className="text-gray-500 truncate max-w-[200px]">
+                            {attrs || displayWeight || 'Standard specs'}
+                          </span>
+                          <div className="shrink-0">
+                            <SmartPriceCell item={item} />
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </div>
-                );
-              })}
+                    );
+                  })}
+                </div>
+              ))}
             </div>
 
             {/* Desktop Table View */}
@@ -1172,148 +1274,160 @@ export default function ItemCatalogue() {
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-50 dark:divide-gray-800/50">
-                {filtered.map(item => {
-                  const isWorkflow = workflowItemIds.has(item.id);
-                  const proposedCode = getProposedMdCode(item);
-                  const displayWeight = getDisplayWeight(item);
-                  const attrs = [item.item_size, item.item_colour, item.item_material]
-                    .filter(Boolean).join(' · ');
-                  const isInactive = item.active_flag === false;
-
-                  return (
-                    <tr
-                      key={item.id}
-                      className={`transition-colors ${
-                        isInactive
-                          ? 'opacity-50 hover:opacity-70'
-                          : 'hover:bg-gray-50/50 dark:hover:bg-white/5'
-                      }`}
-                    >
-                      {/* Name */}
-                      <td className="px-4 py-3 max-w-[240px]">
-                        <p className="font-semibold text-gray-900 dark:text-white truncate" title={item.name}>
-                          {item.name}
-                        </p>
-                        {item.category && (
-                          <p className="text-[10px] text-gray-400 truncate mt-0.5">{item.category}</p>
-                        )}
-                      </td>
-
-                      {/* MD Code */}
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        {isWorkflow ? (
-                          <div>
-                            <span className="font-mono text-xs font-bold text-[var(--color-brand)]">{proposedCode}</span>
-                            <p className="text-[9px] uppercase tracking-widest text-[var(--color-brand)]/60 mt-0.5 font-black">Workflow</p>
-                          </div>
-                        ) : (
-                          <div>
-                            <span className="font-mono text-xs text-gray-400 italic">{proposedCode}</span>
-                            <p className="text-[9px] uppercase tracking-widest text-gray-300 dark:text-gray-600 mt-0.5 font-black">Proposed</p>
-                          </div>
-                        )}
-                      </td>
-
-                      {/* SAP Code */}
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <span className="font-mono text-xs text-gray-600 dark:text-gray-400">
-                          {item.sap_item_code_raw ?? item.sku ?? '—'}
+              {catalogueSections.map(section => (
+                <tbody key={section.id} className="divide-y divide-gray-50 dark:divide-gray-800/50">
+                  {section.name && (
+                    <tr>
+                      <th scope="rowgroup" colSpan={10} className="border-y border-gray-100 bg-gray-50 px-4 py-3 text-left text-sm font-semibold text-gray-800 dark:border-gray-800 dark:bg-white/5 dark:text-gray-100">
+                        {section.name}
+                        <span className="ml-2 text-xs font-normal text-gray-600 dark:text-gray-300">
+                          {section.items.length.toLocaleString()} {section.items.length === 1 ? 'item' : 'items'}
                         </span>
-                      </td>
-
-                      {/* Pool / Catalogue */}
-                      <td className="px-4 py-3 text-xs">
-                        {item.item_pool && (
-                          <span className="block font-medium text-gray-700 dark:text-gray-300">{item.item_pool}</span>
-                        )}
-                        {item.item_catalog && (
-                          <span className="text-gray-400 text-[11px]">{item.item_catalog}</span>
-                        )}
-                        {!item.item_pool && !item.item_catalog && (
-                          <span className="text-gray-300 dark:text-gray-700">—</span>
-                        )}
-                      </td>
-
-                      {/* Attributes */}
-                      <td className="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 max-w-[160px] truncate">
-                        {attrs || <span className="text-gray-300 dark:text-gray-700">—</span>}
-                      </td>
-
-                      {/* Weight */}
-                      <td className="px-4 py-3 text-xs font-mono text-gray-500 dark:text-gray-400 whitespace-nowrap">
-                        {displayWeight ?? <span className="text-gray-300 dark:text-gray-700">—</span>}
-                      </td>
-
-                      {/* Unit Price */}
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <SmartPriceCell item={item} />
-                      </td>
-
-                      {/* RFID */}
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        {item.rfid_flag ? (
-                          <span className="flex items-center gap-1 text-[10px] font-black uppercase tracking-widest text-teal-600 dark:text-teal-400">
-                            <Cpu size={11} /> RFID
-                          </span>
-                        ) : (
-                          <span className="text-[10px] text-gray-300 dark:text-gray-600 font-black uppercase tracking-widest">Non-RFID</span>
-                        )}
-                      </td>
-
-                      {/* Status */}
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        {isInactive ? (
-                          <span className="flex items-center gap-1 text-[10px] font-black uppercase tracking-widest text-gray-400">
-                            <XCircle size={11} /> Archived
-                          </span>
-                        ) : (
-                          <span className="flex items-center gap-1 text-[10px] font-black uppercase tracking-widest text-emerald-600 dark:text-emerald-400">
-                            <CheckCircle2 size={11} /> Active
-                          </span>
-                        )}
-                      </td>
-
-                      {/* Actions */}
-                      <td className="px-4 py-3 text-right sticky right-0 bg-white dark:bg-nocturne shadow-[-8px_0_10px_-8px_rgba(0,0,0,0.06)]">
-                        <div className="flex items-center justify-end gap-1">
-                          <button
-                            onClick={() => setEditingItem(item)}
-                            title="Edit item"
-                            className="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/10 transition-all"
-                          >
-                            <Edit2 size={15} />
-                          </button>
-                          <button
-                            onClick={() => setAuditItem(item)}
-                            title="View audit history"
-                            className="p-1.5 rounded-lg text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 transition-all"
-                          >
-                            <History size={15} />
-                          </button>
-                          {!isInactive ? (
-                            <button
-                              onClick={() => setConfirmArchive(item)}
-                              title="Archive item"
-                              className="p-1.5 rounded-lg text-gray-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-all"
-                            >
-                              <Archive size={15} />
-                            </button>
-                          ) : (
-                            <button
-                              onClick={() => setConfirmReactivate(item)}
-                              title="Restore item"
-                              className="p-1.5 rounded-lg text-gray-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 transition-all"
-                            >
-                              <RefreshCw size={15} />
-                            </button>
-                          )}
-                        </div>
-                      </td>
+                      </th>
                     </tr>
-                  );
-                })}
-              </tbody>
+                  )}
+                  {section.items.map(item => {
+                    const isWorkflow = workflowItemIds.has(item.id);
+                    const proposedCode = getProposedMdCode(item);
+                    const displayWeight = getDisplayWeight(item);
+                    const attrs = [item.item_size, item.item_colour, item.item_material]
+                      .filter(Boolean).join(' · ');
+                    const isInactive = item.active_flag === false;
+
+                    return (
+                      <tr
+                        key={item.id}
+                        className={`transition-colors ${
+                          isInactive
+                            ? 'opacity-50 hover:opacity-70'
+                            : 'hover:bg-gray-50/50 dark:hover:bg-white/5'
+                        }`}
+                      >
+                        {/* Name */}
+                        <td className="px-4 py-3 max-w-[240px]">
+                          <p className="font-semibold text-gray-900 dark:text-white truncate" title={item.name}>
+                            {item.name}
+                          </p>
+                          {item.category && (
+                            <p className="text-[10px] text-gray-400 truncate mt-0.5">{item.category}</p>
+                          )}
+                        </td>
+
+                        {/* MD Code */}
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          {isWorkflow ? (
+                            <div>
+                              <span className="font-mono text-xs font-bold text-[var(--color-brand)]">{proposedCode}</span>
+                              <p className="text-[9px] uppercase tracking-widest text-[var(--color-brand)]/60 mt-0.5 font-black">Workflow</p>
+                            </div>
+                          ) : (
+                            <div>
+                              <span className="font-mono text-xs text-gray-400 italic">{proposedCode}</span>
+                              <p className="text-[9px] uppercase tracking-widest text-gray-300 dark:text-gray-600 mt-0.5 font-black">Proposed</p>
+                            </div>
+                          )}
+                        </td>
+
+                        {/* SAP Code */}
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <span className="font-mono text-xs text-gray-600 dark:text-gray-400">
+                            {item.sap_item_code_raw ?? item.sku ?? '—'}
+                          </span>
+                        </td>
+
+                        {/* Pool / Catalogue */}
+                        <td className="px-4 py-3 text-xs">
+                          {item.item_pool && (
+                            <span className="block font-medium text-gray-700 dark:text-gray-300">{item.item_pool}</span>
+                          )}
+                          {item.item_catalog && (
+                            <span className="text-gray-400 text-[11px]">{item.item_catalog}</span>
+                          )}
+                          {!item.item_pool && !item.item_catalog && (
+                            <span className="text-gray-300 dark:text-gray-700">—</span>
+                          )}
+                        </td>
+
+                        {/* Attributes */}
+                        <td className="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 max-w-[160px] truncate">
+                          {attrs || <span className="text-gray-300 dark:text-gray-700">—</span>}
+                        </td>
+
+                        {/* Weight */}
+                        <td className="px-4 py-3 text-xs font-mono text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                          {displayWeight ?? <span className="text-gray-300 dark:text-gray-700">—</span>}
+                        </td>
+
+                        {/* Unit Price */}
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <SmartPriceCell item={item} />
+                        </td>
+
+                        {/* RFID */}
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          {item.rfid_flag ? (
+                            <span className="flex items-center gap-1 text-[10px] font-black uppercase tracking-widest text-teal-600 dark:text-teal-400">
+                              <Cpu size={11} /> RFID
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-gray-300 dark:text-gray-600 font-black uppercase tracking-widest">Non-RFID</span>
+                          )}
+                        </td>
+
+                        {/* Status */}
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          {isInactive ? (
+                            <span className="flex items-center gap-1 text-[10px] font-black uppercase tracking-widest text-gray-400">
+                              <XCircle size={11} /> Archived
+                            </span>
+                          ) : (
+                            <span className="flex items-center gap-1 text-[10px] font-black uppercase tracking-widest text-emerald-600 dark:text-emerald-400">
+                              <CheckCircle2 size={11} /> Active
+                            </span>
+                          )}
+                        </td>
+
+                        {/* Actions */}
+                        <td className="px-4 py-3 text-right sticky right-0 bg-white dark:bg-nocturne shadow-[-8px_0_10px_-8px_rgba(0,0,0,0.06)]">
+                          <div className="flex items-center justify-end gap-1">
+                            <button
+                              onClick={() => setEditingItem(item)}
+                              title="Edit item"
+                              className="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/10 transition-all"
+                            >
+                              <Edit2 size={15} />
+                            </button>
+                            <button
+                              onClick={() => setAuditItem(item)}
+                              title="View audit history"
+                              className="p-1.5 rounded-lg text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 transition-all"
+                            >
+                              <History size={15} />
+                            </button>
+                            {!isInactive ? (
+                              <button
+                                onClick={() => setConfirmArchive(item)}
+                                title="Archive item"
+                                className="p-1.5 rounded-lg text-gray-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-all"
+                              >
+                                <Archive size={15} />
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => setConfirmReactivate(item)}
+                                title="Restore item"
+                                className="p-1.5 rounded-lg text-gray-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 transition-all"
+                              >
+                                <RefreshCw size={15} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              ))}
             </table>
           </div>
         )}

@@ -585,6 +585,10 @@ export interface PORequest {
   cancellationReason?: string;
   autoCancelledAt?: string;
   assignedApproverId?: string;
+  // Display-only copy of the persisted routing assignment.
+  routingAssignedApproverId?: string;
+  approvalEscalationStage?: 'INTERMEDIATE' | 'FINAL';
+  approvalEscalationAssigneeName?: string;
   isNonDefaultSupplier?: boolean;
   nonDefaultSupplierReason?: string;
 }

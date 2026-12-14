@@ -30,6 +30,8 @@ import { formatCurrency } from '../utils/taxCalculations.ts';
 import CustomerCategoryBadge from './CustomerCategoryBadge.tsx';
 import ExcelColumnFilter, { SortDirection } from './ExcelColumnFilter.tsx';
 import { SiteRequestTracking } from './SiteRequestTracking.tsx';
+import { db } from '../services/db.ts';
+import { getRequestOwnership, requestApprovalNeedsRoute, type RequestApprovalRoute } from '../utils/requestOwnership.ts';
 
 const getPONeedByDate = (po: PORequest): { dateStr: string | null; isOverdue: boolean } => {
   const unfulfilledWithNeedBy = po.lines.find(l => (l.quantityReceived || 0) < l.quantityOrdered && l.needByDate);
@@ -57,8 +59,14 @@ const statusLabel = (status: POStatus) => {
   return status.replace(/_/g, ' ');
 };
 
+function CurrentlyWith({ ownership }: { ownership: ReturnType<typeof getRequestOwnership> }) {
+  return <span className={ownership.kind === 'assigned' ? 'font-medium text-primary' : 'text-secondary'}>
+    {ownership.labels.map((label, index) => <span key={index} className="block break-words">{label}</span>)}
+  </span>;
+}
+
 const POList = ({ filter = 'ALL' }: { filter?: BaseFilter }) => {
-  const { pos, activeSiteIds, hasPermission, currentUser, reloadData, updatePOsNeedByDate } = useApp();
+  const { pos, users, activeSiteIds, hasPermission, currentUser, reloadData, updatePOsNeedByDate } = useApp();
   const visibleRequestIds = useMemo(() => new Set(pos.map(po => po.id)), [pos]);
   const canTrackSiteRequests = hasPermission('view_all_requests');
   const isAdmin = currentUser?.role === 'ADMIN' || currentUser?.roleIds?.includes('ADMIN');
@@ -133,6 +141,29 @@ const POList = ({ filter = 'ALL' }: { filter?: BaseFilter }) => {
 
     return pos;
   }, [pos, filter]);
+
+  const approverDirectory = useMemo(() => new Map(users.map(user => [user.id, user])), [users]);
+  const routeSiteKey = useMemo(() => [...new Set(routeScopedPos.flatMap(po =>
+    po.siteId && requestApprovalNeedsRoute(po) ? [po.siteId] : []
+  ))].sort().join(','), [routeScopedPos]);
+  const routeKey = JSON.stringify([currentUser?.id, routeSiteKey]);
+  const [routeResult, setRouteResult] = useState<{ key: string; bySite: Map<string, RequestApprovalRoute> } | null>(null);
+
+  useEffect(() => {
+    if (!currentUser?.id || !routeSiteKey) return;
+    const controller = new AbortController();
+    void db.getRequestApprovalRoutes(routeSiteKey.split(','), controller.signal).then(routes => {
+      if (!controller.signal.aborted) {
+        setRouteResult({ key: routeKey, bySite: new Map(routes.map(route => [route.site_id, route])) });
+      }
+    }, () => {
+      if (!controller.signal.aborted) setRouteResult(null);
+    });
+    return () => controller.abort();
+  }, [currentUser?.id, routeKey, routeScopedPos, routeSiteKey]);
+
+  const ownershipFor = (po: PORequest) => getRequestOwnership(po, approverDirectory,
+    !po.siteId ? null : routeResult?.key === routeKey ? routeResult.bySite.get(po.siteId) ?? null : undefined);
 
   const handleSort = (column: string, direction: SortDirection) => {
     if (!direction) {
@@ -1182,6 +1213,7 @@ const POList = ({ filter = 'ALL' }: { filter?: BaseFilter }) => {
                     />
                   </div>
                 </th>
+                <th scope="col" className="px-4 py-3.5 whitespace-nowrap">Currently with</th>
                 <th className="px-4 py-3.5 text-center whitespace-nowrap text-tertiary dark:text-gray-500">Action</th>
               </tr>
             </thead>
@@ -1279,6 +1311,9 @@ const POList = ({ filter = 'ALL' }: { filter?: BaseFilter }) => {
                     <td className="px-5 py-4 text-center">
                       <StatusBadge status={po.status} />
                     </td>
+                    <td className="min-w-36 max-w-56 px-4 py-4 text-sm">
+                      <CurrentlyWith ownership={ownershipFor(po)} />
+                    </td>
                     <td className="px-5 py-4 text-center">
                       <Link
                         to={`/requests/${po.id}`}
@@ -1294,7 +1329,7 @@ const POList = ({ filter = 'ALL' }: { filter?: BaseFilter }) => {
               {filteredPos.length === 0 && (
                 <tr>
                   <td
-                    colSpan={isAdmin ? (filter === 'PENDING' ? 12 : 11) : (filter === 'PENDING' ? 11 : 10)}
+                    colSpan={isAdmin ? (filter === 'PENDING' ? 13 : 12) : (filter === 'PENDING' ? 12 : 11)}
                     className="text-center py-12 text-tertiary dark:text-gray-600"
                   >
                     No requests found matching your filters.
@@ -1350,6 +1385,11 @@ const POList = ({ filter = 'ALL' }: { filter?: BaseFilter }) => {
                           <MapPin size={10} />
                           <span className="truncate">{po.site || 'Unknown'}</span>
                         </span>
+                      </div>
+
+                      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-2 text-xs">
+                        <span className="font-semibold text-secondary">Currently with</span>
+                        <CurrentlyWith ownership={ownershipFor(po)} />
                       </div>
 
                       {poNeedBy && (
