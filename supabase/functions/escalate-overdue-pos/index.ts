@@ -39,10 +39,18 @@ Deno.serve(async (req) => {
   }
 
   try {
+    const schedulerBearer = Deno.env.get("PROCUREFLOW_PO_ESCALATION_BEARER") ?? "";
+    if (req.method !== "POST" || !await serviceBearerMatches(bearer(req.headers.get("Authorization")), schedulerBearer)) {
+      return Response.json({ error: "NOT_AUTHORIZED" }, { status: 401, headers: corsHeaders });
+    }
+
     const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-    if (req.method !== "POST" || !await serviceBearerMatches(bearer(req.headers.get("Authorization")), serviceRoleKey)) {
-      return Response.json({ error: "NOT_AUTHORIZED" }, { status: 401, headers: corsHeaders });
+    if (!supabaseUrl || !serviceRoleKey || await serviceBearerMatches(schedulerBearer, serviceRoleKey)) {
+      return Response.json({ success: false, error: "SWEEP_CONFIGURATION_INVALID" }, {
+        headers: corsHeaders,
+        status: 503,
+      });
     }
     const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
 

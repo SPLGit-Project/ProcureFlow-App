@@ -10,8 +10,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Invoke Supabase Edge Function escalate-overdue-pos
+        env:
+          PROCUREFLOW_PO_ESCALATION_BEARER: ${{ secrets.PROCUREFLOW_PO_ESCALATION_BEARER }}
         run: |
-          curl --fail --silent --show-error -X POST \
-            "${{ secrets.VITE_SUPABASE_URL }}/functions/v1/escalate-overdue-pos" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}" \
-            -H "Content-Type: application/json"
+          if [[ -z "$PROCUREFLOW_PO_ESCALATION_BEARER" || "$PROCUREFLOW_PO_ESCALATION_BEARER" =~ [[:space:]] ]]; then
+            echo "::error::The scheduler bearer is not configured correctly."
+            exit 1
+          fi
+
+          if ! status="$(
+            printf 'Authorization: Bearer %s\n' "$PROCUREFLOW_PO_ESCALATION_BEARER" |
+              curl --disable --silent --output /dev/null --write-out '%{http_code}' \
+                --request POST --header @- --header 'Content-Type: application/json' \
+                https://yasosgkznoxamysutxfc.supabase.co/functions/v1/escalate-overdue-pos
+          )"; then
+            echo "::error::Escalation request failed before an HTTP response was available."
+            exit 1
+          fi
+
+          printf 'Escalation endpoint HTTP %s\n' "$status"
+          test "$status" = 200

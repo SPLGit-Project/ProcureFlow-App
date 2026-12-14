@@ -12,6 +12,12 @@ on:
       - "tests/deployment/**"
       - ".github/workflows/deploy-supabase.yml"
   workflow_dispatch:
+    inputs:
+      plan_only:
+        description: Run the linked migration dry run without applying or deploying anything
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -22,6 +28,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.plan_only == true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -30,6 +37,34 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Identify the staged escalation migration release
+        id: scope
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          # Keep the normal linked migration steps for the staged escalation release.
+          # An escalation-only change does not need an Azure DB proxy refresh.
+          if [[ "$BEFORE_SHA" != "$(git rev-parse HEAD^ 2>/dev/null)" ]]; then
+            exit 0
+          fi
+
+          changed_paths="$(git diff --name-only "$BEFORE_SHA" HEAD -- supabase/ scripts/verify_supabase_migrations.mjs tests/deployment/ .github/workflows/deploy-supabase.yml)"
+          staged_migration=false
+          while IFS= read -r path; do
+            case "$path" in
+              supabase/migrations/20261214002551_po_approval_escalation_stages.sql) staged_migration=true ;;
+              supabase/functions/escalate-overdue-pos/index.ts|.github/workflows/deploy-supabase.yml) ;;
+              *) exit 0 ;;
+            esac
+          done <<< "$changed_paths"
+
+          if [[ "$staged_migration" == true ]]; then
+            echo 'escalation_only=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -55,9 +90,11 @@ jobs:
         run: supabase db push --linked --dry-run --skip-vault
 
       - name: Apply pending migrations
+        if: inputs.plan_only != true
         run: supabase db push --linked --skip-vault --yes
 
       - name: Set Azure AD service principal secrets on edge function
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true'
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -71,6 +108,7 @@ jobs:
             --project-ref "$SUPABASE_PROJECT_REF"
 
       - name: Deploy azure-db-proxy edge function
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true'
         run: |
           supabase functions deploy azure-db-proxy \
             --project-ref "$SUPABASE_PROJECT_REF" \
@@ -78,6 +116,7 @@ jobs:
             --import-map supabase/functions/import_map.json
 
       - name: Verify edge function authentication
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true'
         run: |
           status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             "https://${SUPABASE_PROJECT_REF}.supabase.co/functions/v1/azure-db-proxy")

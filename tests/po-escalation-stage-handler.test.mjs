@@ -11,7 +11,9 @@ const { outputText } = transpileModule(
   { compilerOptions: { target: ScriptTarget.ES2022 } },
 );
 
-const token = 'fixture-only';
+const token = 'scheduler-fixture-only';
+const databaseKey = 'database-fixture-only';
+const databaseUrl = 'https://database.fixture.invalid';
 const now = '2025-01-10T00:00:00.000Z';
 const cutoff48 = '2025-01-08T00:00:00.000Z';
 const cutoff72 = '2025-01-07T00:00:00.000Z';
@@ -29,6 +31,9 @@ class FixedDate extends Date {
 }
 
 function setup({
+  schedulerBearer = token,
+  serviceRoleKey = databaseKey,
+  supabaseUrl = databaseUrl,
   sites = ['pilot'],
   routes = [enabled('pilot')],
   sla = {},
@@ -42,6 +47,7 @@ function setup({
   const claims = [];
   let handler;
   let clientCalls = 0;
+  const environmentReads = [];
 
   const fixture = {
     from(table) {
@@ -125,15 +131,19 @@ function setup({
       return stage === 'ERROR' ? { data: null, error: {} } : { data: stage ?? null, error: null };
     },
   };
-  function createClient() {
+  function createClient(url, credential) {
+    assert.equal(url, databaseUrl);
+    assert.equal(credential, databaseKey);
     clientCalls++;
     return fixture;
   }
   const runtime = {
     env: {
       get(name) {
-        if (name === 'SUPABASE_SERVICE_ROLE_KEY') return token;
-        if (name === 'SUPABASE_URL') return 'https://database.fixture.invalid';
+        environmentReads.push(name);
+        if (name === 'PROCUREFLOW_PO_ESCALATION_BEARER') return schedulerBearer ?? undefined;
+        if (name === 'SUPABASE_SERVICE_ROLE_KEY') return serviceRoleKey ?? undefined;
+        if (name === 'SUPABASE_URL') return supabaseUrl ?? undefined;
         throw new Error('Unexpected environment lookup');
       },
     },
@@ -145,17 +155,48 @@ function setup({
   );
   async function invoke(provided = token) {
     const response = await handler(new Request('https://workflow.fixture.invalid', {
-      method: 'POST', headers: { Authorization: 'Bearer ' + provided },
+      method: 'POST', headers: provided === null ? {} : { Authorization: 'Bearer ' + provided },
     }));
     return { status: response.status, body: await response.json() };
   }
-  return { invoke, reads, claims, clientCalls: () => clientCalls };
+  return { invoke, reads, claims, environmentReads, clientCalls: () => clientCalls };
 }
 
-test('rejects the wrong bearer before creating a database client', async () => {
-  const fixture = setup();
-  assert.deepEqual(await fixture.invoke('wrong-fixture-value'), { status: 401, body: { error: 'NOT_AUTHORIZED' } });
+test('rejects absent, wrong, and internal DB bearers before reading DB configuration', async () => {
+  for (const supplied of [null, 'wrong-fixture-value', databaseKey]) {
+    const fixture = setup();
+    assert.deepEqual(await fixture.invoke(supplied), { status: 401, body: { error: 'NOT_AUTHORIZED' } });
+    assert.equal(fixture.clientCalls(), 0);
+    assert.deepEqual(fixture.environmentReads, ['PROCUREFLOW_PO_ESCALATION_BEARER']);
+    assert.deepEqual(fixture.reads, []);
+  }
+});
+
+test('rejects authentication if the scheduler bearer is absent with no internal fallback', async () => {
+  const fixture = setup({ schedulerBearer: null });
+  for (const supplied of [token, databaseKey]) {
+    assert.deepEqual(await fixture.invoke(supplied), { status: 401, body: { error: 'NOT_AUTHORIZED' } });
+  }
   assert.equal(fixture.clientCalls(), 0);
+  assert.deepEqual(fixture.environmentReads, ['PROCUREFLOW_PO_ESCALATION_BEARER', 'PROCUREFLOW_PO_ESCALATION_BEARER']);
+});
+
+test('admits the scheduler bearer and passes only the internal key to the database client', async () => {
+  const fixture = setup();
+  assert.equal((await fixture.invoke()).status, 200);
+  assert.equal(fixture.clientCalls(), 1);
+  assert.deepEqual(fixture.environmentReads, ['PROCUREFLOW_PO_ESCALATION_BEARER', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY']);
+});
+
+test('fails closed if the two credentials are equal or internal configuration is missing', async () => {
+  for (const options of [{ schedulerBearer: databaseKey }, { serviceRoleKey: null }, { supabaseUrl: null }]) {
+    const fixture = setup(options);
+    assert.deepEqual(await fixture.invoke(options.schedulerBearer ?? token), {
+      status: 503, body: { success: false, error: 'SWEEP_CONFIGURATION_INVALID' },
+    });
+    assert.equal(fixture.clientCalls(), 0);
+    assert.deepEqual(fixture.reads, []);
+  }
 });
 
 test('distinguishes no workflows, no enabled routes, and enabled routes with no eligible orders', async () => {
