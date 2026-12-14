@@ -611,8 +611,17 @@ export class SiteApprovalWorkflowService {
     return this.inMemoryWorkflows.get(siteId) || null;
   }
 
+  cachePersistedWorkflows(workflows: readonly SiteApprovalWorkflow[]): void {
+    this.inMemoryWorkflows = new Map(workflows.map(workflow => [workflow.site_id, workflow]));
+    try {
+      this.storageAdapter.setItem(STORAGE_KEY_SITE_WORKFLOWS, JSON.stringify(workflows));
+    } catch (err) {
+      console.warn('Could not cache persisted workflows:', err);
+    }
+  }
+
   /**
-   * Save or update a site approval workflow with persistence across reloads/restarts
+   * Save or update a site approval workflow in the local preview store.
    */
   async saveSiteWorkflow(workflow: SiteApprovalWorkflow, actorName = 'Admin'): Promise<SiteApprovalWorkflow> {
     const updated: SiteApprovalWorkflow = {
