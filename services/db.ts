@@ -6,6 +6,7 @@ import { normalizeSupplierContacts } from '../utils/suppliers.ts';
 import { calculateLinePricing, calculatePOTotals, roundCurrency } from '../utils/taxCalculations.ts';
 import { validLinkedRequestId } from '../utils/requestDeepLink.mjs';
 import { assertMutationAffected } from '../utils/mutationGuard.mjs';
+import type { RequestApprovalRoute } from '../utils/requestOwnership.ts';
 
 
 
@@ -16,7 +17,7 @@ type DbSupplierProductMapRow = { id: string; supplier_id: string; product_id: st
 type DbProductAvailabilityRow = { id: string; product_id: string; supplier_id: string; available_units: number; available_order_qty: number; updated_at: string };
 type DbCatalogItemRow = { id: string; item_id: string; supplier_id: string; supplier_sku: string; price: number };
 type DbStockSnapshotRow = { id: string; supplier_id: string; supplier_sku: string; source_supplier_sku?: string; product_name: string; available_qty: number; stock_on_hand: number; committed_qty: number; back_ordered_qty: number; total_stock_qty: number; snapshot_date: string; source_report_name: string; customer_stock_code: string; range_name: string; category: string; sub_category: string; stock_type: string; carton_qty: number; soh_value_at_sell: number; sell_price: number; unit_price?: number; incoming_stock: SupplierStockSnapshot['incomingStock']; customer_stock_code_raw: string; customer_stock_code_norm: string; customer_stock_code_alt_norm: string };
-type DbPORequestRow = { id: string; display_id: string; request_date: string; requester_id: string; requester: { name: string }; site_id: string; site: { name: string }; supplier_id: string; supplier: { name: string }; status: PORequest['status']; total_amount: number; subtotal_amount?: number; tax_total_amount?: number; total_amount_inc_gst?: number; approvals: { id: string; action: ApprovalEvent['action']; date: string; approver_name: string; comments: string }[]; lines: { id: string; item_id: string; item_name: string; sku: string; quantity_ordered: number; quantity_received: number; unit_price: number; total_price: number; tax_code?: string; tax_rate?: number; tax_amount?: number; total_price_inc_gst?: number; concur_po_number: string; is_force_closed?: boolean; need_by_date?: string }[]; deliveries: { id: string; date: string; docket_number: string; received_by: string; received_by_id: string; lines: { id: string; po_line_id: string; quantity: number; invoice_number: string; is_capitalised: boolean; capitalised_date: string; freight_amount: number }[] }[]; concur_po_number?: string; reason_for_request: PORequest['reasonForRequest']; customer_name: string; concur_request_number: string; po_lines: { concur_po_number: string }[]; comments: string; approved_at?: string; reservation_expires_at?: string; concur_linked_at?: string; cancellation_reason?: string; auto_cancelled_at?: string; is_non_default_supplier?: boolean; non_default_supplier_reason?: string; created_at?: string; updated_at?: string; };
+type DbPORequestRow = { id: string; display_id: string; request_date: string; requester_id: string; requester: { name: string }; site_id: string; site: { name: string }; supplier_id: string; supplier: { name: string }; status: PORequest['status']; total_amount: number; subtotal_amount?: number; tax_total_amount?: number; total_amount_inc_gst?: number; approvals: { id: string; action: ApprovalEvent['action']; date: string; approver_name: string; comments: string }[]; lines: { id: string; item_id: string; item_name: string; sku: string; quantity_ordered: number; quantity_received: number; unit_price: number; total_price: number; tax_code?: string; tax_rate?: number; tax_amount?: number; total_price_inc_gst?: number; concur_po_number: string; is_force_closed?: boolean; need_by_date?: string }[]; deliveries: { id: string; date: string; docket_number: string; received_by: string; received_by_id: string; lines: { id: string; po_line_id: string; quantity: number; invoice_number: string; is_capitalised: boolean; capitalised_date: string; freight_amount: number }[] }[]; concur_po_number?: string; reason_for_request: PORequest['reasonForRequest']; customer_name: string; concur_request_number: string; po_lines: { concur_po_number: string }[]; comments: string; approved_at?: string; reservation_expires_at?: string; concur_linked_at?: string; cancellation_reason?: string; auto_cancelled_at?: string; is_non_default_supplier?: boolean; non_default_supplier_reason?: string; assigned_approver_id?: string | null; approval_escalation_stage?: PORequest['approvalEscalationStage'] | null; approval_escalation_assignee_name?: string | null; created_at?: string; updated_at?: string; };
 type DbWorkflowStepRow = { id: string; step_name: string; approver_role: string; approver_type: WorkflowStep['approverType']; approver_id: string; condition_type: WorkflowStep['conditionType']; condition_value: number; order: number; is_active: boolean };
 type DbNotificationRuleRow = { id: string; event_type: NotificationRule['eventType']; label: string; is_active: boolean; recipients: NotificationRule['recipients'] };
 type DbAppNotificationRow = { id: string; user_id: string; title: string; message: string; is_read: boolean; link: string; created_at: string };
@@ -708,6 +709,17 @@ export const db = {
         })) as PORequest[];
     },
 
+    getRequestApprovalRoutes: async (siteIds: string[], signal: AbortSignal): Promise<RequestApprovalRoute[]> => {
+        if (siteIds.length === 0) return [];
+        const { data, error } = await supabase.from('site_approval_workflows')
+            .select('site_id,approval_manager_id,approval_manager_name,escalation_manager_id,escalation_manager_name')
+            .eq('is_active', true)
+            .in('site_id', siteIds)
+            .abortSignal(signal);
+        if (error) throw error;
+        return data ?? [];
+    },
+
     getPOs: async (siteIds?: string[], exactRequest?: { id: string; signal: AbortSignal }): Promise<PORequest[]> => {
         if (exactRequest && (!(siteIds?.length === 1) || !validLinkedRequestId(exactRequest.id))) return [];
         let query = supabase
@@ -748,6 +760,9 @@ export const db = {
             supplierId: p.supplier_id,
             supplierName: p.supplier?.name || 'Unknown',
             status: p.status,
+            routingAssignedApproverId: p.assigned_approver_id ?? undefined,
+            approvalEscalationStage: p.approval_escalation_stage ?? undefined,
+            approvalEscalationAssigneeName: p.approval_escalation_assignee_name ?? undefined,
             totalAmount: p.total_amount || 0,
             subtotalAmount: p.subtotal_amount !== undefined && p.subtotal_amount !== null ? Number(p.subtotal_amount) : (p.total_amount || 0),
             taxTotalAmount: p.tax_total_amount !== undefined && p.tax_total_amount !== null ? Number(p.tax_total_amount) : Number((Number(p.total_amount || 0) * 0.10).toFixed(2)),
