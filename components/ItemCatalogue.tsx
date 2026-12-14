@@ -355,6 +355,37 @@ function StatCard({
 
 // ── Main component ─────────────────────────────────────────────────────────────
 
+type SupplierDisclosure = {
+  session: string;
+  openGroups: ReadonlySet<string>;
+  closedSearchGroups: ReadonlySet<string>;
+};
+
+function SupplierGroupButton({
+  name, count, expanded, onToggle,
+}: { name: string; count: number; expanded: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      onClick={onToggle}
+      className="flex min-h-11 w-full items-center gap-2 px-4 py-2.5 text-left hover:bg-gray-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-700 dark:hover:bg-white/10 dark:focus-visible:outline-indigo-300"
+    >
+      <ChevronDown
+        aria-hidden="true"
+        size={18}
+        className={`shrink-0 text-gray-600 transition-transform motion-reduce:transition-none dark:text-gray-300 ${expanded ? '' : '-rotate-90'}`}
+      />
+      <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+        <span className="min-w-0 break-words">{name}</span>
+        <span className="whitespace-nowrap text-xs font-normal text-gray-600 dark:text-gray-300">
+          {count.toLocaleString()} {count === 1 ? 'item' : 'items'}
+        </span>
+      </span>
+    </button>
+  );
+}
+
 export default function ItemCatalogue() {
   const {
     addItem,
@@ -367,6 +398,7 @@ export default function ItemCatalogue() {
     upsertAttributeOption,
     items: contextItems,
     currentUser,
+    authSessionId,
     isLoadingData,
   } = useApp();
   const { success, error: showError } = useToast();
@@ -395,6 +427,39 @@ export default function ItemCatalogue() {
   const [filterMinGsm, setFilterMinGsm] = useState('');
   const [filterMaxGsm, setFilterMaxGsm] = useState('');
   const [showFilters, setShowFilters] = useState(false);
+
+  const disclosureSession = JSON.stringify([currentUser?.id, authSessionId]);
+  const [supplierDisclosure, setSupplierDisclosure] = useState<SupplierDisclosure | null>(null);
+  const activeDisclosure = supplierDisclosure?.session === disclosureSession ? supplierDisclosure : null;
+  const hasSearch = search.trim() !== '';
+
+  useEffect(() => {
+    setSupplierDisclosure(previous => previous?.session === disclosureSession ? previous : null);
+  }, [disclosureSession]);
+
+  const updateSearch = (next: string) => {
+    setSearch(next);
+    if (next.trim().toLowerCase() !== search.trim().toLowerCase()) {
+      setSupplierDisclosure(previous => previous?.closedSearchGroups.size
+        ? { ...previous, closedSearchGroups: new Set() }
+        : previous);
+    }
+  };
+
+  const isSupplierGroupOpen = (id: string) => hasSearch
+    ? !activeDisclosure?.closedSearchGroups.has(id)
+    : activeDisclosure?.openGroups.has(id) ?? false;
+
+  const toggleSupplierGroup = (id: string) => {
+    setSupplierDisclosure(previous => {
+      const state: SupplierDisclosure = previous?.session === disclosureSession
+        ? previous
+        : { session: disclosureSession, openGroups: new Set(), closedSearchGroups: new Set() };
+      const groups = new Set(hasSearch ? state.closedSearchGroups : state.openGroups);
+      if (!groups.delete(id)) groups.add(id);
+      return hasSearch ? { ...state, closedSearchGroups: groups } : { ...state, openGroups: groups };
+    });
+  };
 
   // ── Admin gate ────────────────────────────────────────────────────────────
   const isAdmin = currentUser?.role === 'ADMIN' || currentUser?.roleIds?.includes('ADMIN');
@@ -588,7 +653,7 @@ export default function ItemCatalogue() {
     (filterMinGsm || filterMaxGsm ? 1 : 0);
 
   const clearSubFilters = () => {
-    setSearch('');
+    updateSearch('');
     setFilterPool('');
     setFilterCatalog('');
     setFilterCategory('');
@@ -851,7 +916,7 @@ export default function ItemCatalogue() {
               type="text"
               placeholder="Search name, code, price, GSM, attributes…"
               value={search}
-              onChange={e => setSearch(e.target.value)}
+              onChange={e => updateSearch(e.target.value)}
               className="pl-9 pr-3 py-2 text-sm border border-gray-200 dark:border-gray-700 rounded-xl bg-white dark:bg-nocturne text-gray-800 dark:text-gray-200 focus:outline-none focus:ring-2 focus:ring-[var(--color-brand)]/30 w-full sm:w-72"
             />
           </div>
@@ -1009,7 +1074,7 @@ export default function ItemCatalogue() {
           {search && (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--color-brand)]/10 text-[var(--color-brand)] font-medium">
               Search: "{search}"
-              <button onClick={() => setSearch('')} className="hover:opacity-75"><X size={12} /></button>
+              <button onClick={() => updateSearch('')} className="hover:opacity-75"><X size={12} /></button>
             </span>
           )}
           {filterPool && (
@@ -1156,14 +1221,16 @@ export default function ItemCatalogue() {
               {catalogueSections.map(section => (
                 <div key={section.id} className="divide-y divide-gray-100 dark:divide-gray-800">
                   {section.name && (
-                    <h3 className="flex flex-wrap items-baseline gap-x-2 bg-gray-50 px-4 py-3 text-sm font-semibold text-gray-800 dark:bg-white/5 dark:text-gray-100">
-                      {section.name}
-                      <span className="text-xs font-normal text-gray-600 dark:text-gray-300">
-                        {section.items.length.toLocaleString()} {section.items.length === 1 ? 'item' : 'items'}
-                      </span>
+                    <h3 className="bg-gray-50 text-sm font-semibold text-gray-800 dark:bg-white/5 dark:text-gray-100">
+                      <SupplierGroupButton
+                        name={section.name}
+                        count={section.items.length}
+                        expanded={isSupplierGroupOpen(section.id)}
+                        onToggle={() => toggleSupplierGroup(section.id)}
+                      />
                     </h3>
                   )}
-                  {section.items.map(item => {
+                  {(!section.name || isSupplierGroupOpen(section.id)) && section.items.map(item => {
                     const isWorkflow = workflowItemIds.has(item.id);
                     const proposedCode = getProposedMdCode(item);
                     const displayWeight = getDisplayWeight(item);
@@ -1278,15 +1345,17 @@ export default function ItemCatalogue() {
                 <tbody key={section.id} className="divide-y divide-gray-50 dark:divide-gray-800/50">
                   {section.name && (
                     <tr>
-                      <th scope="rowgroup" colSpan={10} className="border-y border-gray-100 bg-gray-50 px-4 py-3 text-left text-sm font-semibold text-gray-800 dark:border-gray-800 dark:bg-white/5 dark:text-gray-100">
-                        {section.name}
-                        <span className="ml-2 text-xs font-normal text-gray-600 dark:text-gray-300">
-                          {section.items.length.toLocaleString()} {section.items.length === 1 ? 'item' : 'items'}
-                        </span>
+                      <th scope="rowgroup" colSpan={10} className="border-y border-gray-100 bg-gray-50 p-0 text-left text-sm font-semibold text-gray-800 dark:border-gray-800 dark:bg-white/5 dark:text-gray-100">
+                        <SupplierGroupButton
+                          name={section.name}
+                          count={section.items.length}
+                          expanded={isSupplierGroupOpen(section.id)}
+                          onToggle={() => toggleSupplierGroup(section.id)}
+                        />
                       </th>
                     </tr>
                   )}
-                  {section.items.map(item => {
+                  {(!section.name || isSupplierGroupOpen(section.id)) && section.items.map(item => {
                     const isWorkflow = workflowItemIds.has(item.id);
                     const proposedCode = getProposedMdCode(item);
                     const displayWeight = getDisplayWeight(item);
