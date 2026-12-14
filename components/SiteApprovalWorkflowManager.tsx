@@ -11,8 +11,7 @@ import {
   siteApprovalWorkflowService, 
   SiteApprovalWorkflow, 
   ApprovalNotificationRecord, 
-  WorkflowAuditEntry, 
-  VERIFIED_APPROVAL_IDENTITIES 
+  WorkflowAuditEntry
 } from '../services/siteApprovalWorkflowService';
 import { 
   siteApprovalIntegrationService, 
@@ -20,7 +19,7 @@ import {
 } from '../services/siteApprovalIntegrationService';
 
 export const SiteApprovalWorkflowManager: React.FC = () => {
-  const { sites, currentUser, isUserAdmin, hasPermission } = useApp();
+  const { currentUser, users, roles, isUserAdmin, hasPermission } = useApp();
   const { toasts, dismissToast, success, error, info } = useToast();
 
   const [activeTab, setActiveTab] = useState<'MATRIX' | 'AUDIT'>('MATRIX');
@@ -29,6 +28,8 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
   const [isEditingModalOpen, setIsEditingModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
+  const [loadError, setLoadError] = useState('');
 
   // Live Notification Dispatch Mode
   const [dispatchMode, setDispatchMode] = useState<NotificationDispatchMode>(() => 
@@ -52,18 +53,38 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
     );
   }, [currentUser, hasPermission, isUserAdmin]);
 
+  const primaryRole = currentUser?.realRole ?? currentUser?.role;
+  const canEditSiteWorkflow = currentUser?.status === 'APPROVED'
+    && (primaryRole === 'ADMIN' || primaryRole === 'admin');
+  const editingSiteId = editingWorkflow?.site_id;
+  const eligibleApprovers = useMemo(() => users.filter(user =>
+    user.status === 'APPROVED'
+    && Boolean(editingSiteId && user.siteIds.includes(editingSiteId))
+    && Boolean(user.name.trim() && user.email.trim())
+    && roles.some(role =>
+      (role.id === (user.realRole ?? user.role) || user.roleIds?.includes(role.id))
+      && role.permissions.includes('approve_requests')
+    )
+  ), [users, roles, editingSiteId]);
+  const selectedApprover = eligibleApprovers.find(user => user.id === editingWorkflow?.approval_manager_id);
+
   useEffect(() => {
+    setIsEditingModalOpen(false);
+    setEditingWorkflow(null);
     loadData();
-  }, []);
+  }, [currentUser?.id]);
 
   const loadData = async () => {
     setIsLoading(true);
+    setLoadError('');
+    setNotificationLogs(siteApprovalWorkflowService.getNotificationLogs());
+    setAuditLogs(siteApprovalWorkflowService.getAuditLogs());
+    setDispatchMode(siteApprovalIntegrationService.getDispatchMode());
     try {
-      const list = await siteApprovalWorkflowService.getSiteWorkflows();
-      setWorkflows(list);
-      setNotificationLogs(siteApprovalWorkflowService.getNotificationLogs());
-      setAuditLogs(siteApprovalWorkflowService.getAuditLogs());
-      setDispatchMode(siteApprovalIntegrationService.getDispatchMode());
+      setWorkflows(await siteApprovalIntegrationService.getPersistedWorkflows());
+    } catch {
+      setWorkflows([]);
+      setLoadError('Could not load saved site workflows. Try again.');
     } finally {
       setIsLoading(false);
     }
@@ -111,45 +132,26 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
   };
 
   const handleOpenEditModal = (siteId: string) => {
-    const existing = workflows.find(w => w.site_id === siteId);
-    const siteObj = (sites || []).find(s => s.id === siteId);
-    setEditingWorkflow(existing || {
-      site_id: siteId,
-      site_name: siteObj?.name || 'Facility',
-      approval_manager_id: 'mgr_' + siteId.slice(0, 8),
-      approval_manager_name: '',
-      approval_manager_email: '',
-      escalation_manager_id: VERIFIED_APPROVAL_IDENTITIES.ESCALATION_MANAGER_COO.id,
-      escalation_manager_name: VERIFIED_APPROVAL_IDENTITIES.ESCALATION_MANAGER_COO.name,
-      escalation_manager_email: VERIFIED_APPROVAL_IDENTITIES.ESCALATION_MANAGER_COO.email,
-      escalation_mode: 'AUTO',
-      escalation_sla_hours: 72,
-      sla_status: 'ACTIVE_AUTO',
-      is_active: true,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    });
+    const workflow = workflows.find(row => row.site_id === siteId);
+    if (!workflow || !canEditSiteWorkflow) return;
+    setEditingWorkflow(workflow);
     setIsEditingModalOpen(true);
   };
 
   const handleSaveModal = async () => {
-    if (!editingWorkflow) return;
-    if (!canManageWorkflows) {
-      error('Unauthorized: You require System Admin or manage_workflows permission.');
-      return;
+    if (!editingWorkflow || !selectedApprover || !currentUser || !canEditSiteWorkflow || isSaving) return;
+
+    setIsSaving(true);
+    try {
+      const savedWorkflows = await siteApprovalIntegrationService.savePersistedWorkflow(editingWorkflow, currentUser.name);
+      setWorkflows(savedWorkflows);
+      setIsEditingModalOpen(false);
+      success('Approval workflow for ' + editingWorkflow.site_name + ' saved and persisted.');
+    } catch (err) {
+      error(err instanceof Error ? err.message : 'Could not save the site approval workflow.');
+    } finally {
+      setIsSaving(false);
     }
-    if (!editingWorkflow.approval_manager_name.trim()) {
-      error('Please enter a Site Approval Manager name');
-      return;
-    }
-    if (!editingWorkflow.approval_manager_email.trim()) {
-      error('Please enter a Site Approval Manager email');
-      return;
-    }
-    const saved = await siteApprovalWorkflowService.saveSiteWorkflow(editingWorkflow, currentUser?.name || 'Admin');
-    await loadData();
-    setIsEditingModalOpen(false);
-    success(`Approval workflow for ${saved.site_name} saved and persisted.`);
   };
 
   const filteredWorkflows = useMemo(() => {
@@ -304,7 +306,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
             <div className="flex items-center gap-3 text-xs text-gray-500 dark:text-gray-400">
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                <span>All 11 facilities covered</span>
+                <span>{workflows.length} configured sites</span>
               </span>
               <span className="text-gray-300 dark:text-gray-600">•</span>
               <span className="flex items-center gap-1.5">
@@ -313,6 +315,14 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
               </span>
             </div>
           </div>
+
+          {loadError && (
+            <div role="alert" className="flex items-center gap-3 text-xs text-red-600 dark:text-red-400">
+              <span>{loadError}</span>
+              <button type="button" className="font-semibold underline" onClick={loadData}>Retry</button>
+            </div>
+          )}
+          {isLoading && <p role="status" className="text-xs text-gray-500">Loading site workflows…</p>}
 
           {/* Facility Cards Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -353,9 +363,9 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleOpenEditModal(wf.site_id)}
-                      disabled={!canManageWorkflows}
+                      disabled={!canEditSiteWorkflow || isLoading}
                       className="p-1.5 rounded-lg text-gray-400 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-white/5 transition-colors cursor-pointer disabled:opacity-40"
-                      title={canManageWorkflows ? 'Edit Approver / SLA' : 'Requires admin permission'}
+                      title={canEditSiteWorkflow ? 'Edit Approver' : 'Requires admin permission'}
                     >
                       <Edit2 size={14} />
                     </button>
@@ -365,9 +375,11 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                   <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-white/5 border border-gray-100 dark:border-white/5 space-y-1.5">
                     <div className="flex items-center justify-between text-[10px] font-black uppercase text-gray-500 dark:text-gray-400">
                       <span>Designated Approving Manager</span>
-                      <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                        <CheckCircle2 size={11} /> Entra Verified
-                      </span>
+                      {wf.approval_manager_entra_id && (
+                        <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle2 size={11} /> Entra Verified
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-2.5">
                       <div className="w-8 h-8 rounded-full bg-sky-600 text-white font-bold flex items-center justify-center text-xs shrink-0">
@@ -507,12 +519,13 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                   <h3 className="text-sm font-bold text-gray-900 dark:text-white">
                     Edit Workflow: {editingWorkflow.site_name}
                   </h3>
-                  <p className="text-[11px] text-gray-500">Configure site approver and escalation SLA</p>
+                  <p className="text-[11px] text-gray-500">Choose the approval manager for this site</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setIsEditingModalOpen(false)}
+                disabled={isSaving}
                 className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-white rounded-lg"
               >
                 <X size={16} />
@@ -521,29 +534,37 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
 
             <div className="space-y-3.5 text-xs">
               <div>
-                <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
-                  Site Approval Manager Name
+                <label htmlFor="site-approval-manager" className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
+                  Site Approval Manager
                 </label>
-                <input
-                  type="text"
-                  value={editingWorkflow.approval_manager_name}
-                  onChange={e => setEditingWorkflow({ ...editingWorkflow, approval_manager_name: e.target.value })}
-                  placeholder="e.g. Matthew Mancuso"
+                <select
+                  id="site-approval-manager"
+                  disabled={isSaving}
+                  value={editingWorkflow.approval_manager_id}
+                  onChange={event => {
+                    const approver = eligibleApprovers.find(user => user.id === event.target.value);
+                    if (!approver) return;
+                    setEditingWorkflow({
+                      ...editingWorkflow,
+                      approval_manager_id: approver.id,
+                      approval_manager_name: approver.name,
+                      approval_manager_email: approver.email,
+                    });
+                  }}
                   className="w-full bg-gray-50 dark:bg-surface border border-gray-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-gray-900 dark:text-white font-medium"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
-                  Site Approval Manager Email
-                </label>
-                <input
-                  type="email"
-                  value={editingWorkflow.approval_manager_email}
-                  onChange={e => setEditingWorkflow({ ...editingWorkflow, approval_manager_email: e.target.value })}
-                  placeholder="e.g. matthew.mancuso@splservices.com.au"
-                  className="w-full bg-gray-50 dark:bg-surface border border-gray-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-gray-900 dark:text-white font-medium"
-                />
+                >
+                  {!selectedApprover && (
+                    <option value={editingWorkflow.approval_manager_id} disabled>
+                      {editingWorkflow.approval_manager_name || 'Select an eligible approval manager'}
+                    </option>
+                  )}
+                  {eligibleApprovers.map(approver => (
+                    <option key={approver.id} value={approver.id}>{approver.name} ({approver.email})</option>
+                  ))}
+                </select>
+                {!eligibleApprovers.length && (
+                  <p className="mt-1 text-gray-500">No eligible approvers are available for this site.</p>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -551,27 +572,16 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                   <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
                     Escalation Mode
                   </label>
-                  <select
-                    value={editingWorkflow.escalation_mode || 'AUTO'}
-                    onChange={e => setEditingWorkflow({ ...editingWorkflow, escalation_mode: e.target.value as any })}
-                    className="w-full bg-gray-50 dark:bg-surface border border-gray-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-gray-900 dark:text-white font-medium"
-                  >
-                    <option value="AUTO">AUTO (Automatic on SLA)</option>
-                    <option value="MANUAL">MANUAL (On-Demand Button)</option>
-                  </select>
+                  <p className="text-xs text-gray-600 dark:text-gray-300">
+                    {editingWorkflow.escalation_mode === 'AUTO' ? 'Automatic on SLA' : 'On-demand'}
+                  </p>
                 </div>
 
                 <div>
                   <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
                     Escalation SLA (Hours)
                   </label>
-                  <input
-                    type="number"
-                    value={editingWorkflow.escalation_sla_hours || 72}
-                    onChange={e => setEditingWorkflow({ ...editingWorkflow, escalation_sla_hours: parseInt(e.target.value) || 72 })}
-                    min="1"
-                    className="w-full bg-gray-50 dark:bg-surface border border-gray-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-gray-900 dark:text-white font-medium"
-                  />
+                  <p className="text-xs text-gray-600 dark:text-gray-300">{editingWorkflow.escalation_sla_hours}</p>
                 </div>
               </div>
 
@@ -592,6 +602,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setIsEditingModalOpen(false)}
+                disabled={isSaving}
                 className="px-4 py-2 rounded-xl text-xs font-semibold text-gray-500 hover:text-gray-700 dark:hover:text-white transition-all cursor-pointer"
               >
                 Cancel
@@ -599,10 +610,11 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
               <button
                 type="button"
                 onClick={handleSaveModal}
-                className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold shadow-md shadow-sky-500/20 transition-all cursor-pointer flex items-center gap-1.5"
+                disabled={!selectedApprover || !canEditSiteWorkflow || isSaving}
+                className="disabled:opacity-50 px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold shadow-md shadow-sky-500/20 transition-all cursor-pointer flex items-center gap-1.5"
               >
                 <Save size={13} />
-                <span>Save Workflow</span>
+                <span>{isSaving ? 'Saving…' : 'Save Workflow'}</span>
               </button>
             </div>
           </div>
