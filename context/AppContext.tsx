@@ -1989,6 +1989,21 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
           : getAssignedRoleIds(currentUser);
       const assignedRoles = roles.filter(r => assignedRoleIds.includes(r.id));
 
+      if (po.approvalEscalationStage) {
+          const awaitingStageDecision = po.approvalEscalationStage === 'INTERMEDIATE'
+              ? po.status === 'PENDING_APPROVAL'
+              : po.status === 'ESCALATED';
+          return awaitingStageDecision
+              && currentUser.status === 'APPROVED'
+              && currentUser.id === po.routingAssignedApproverId
+              && currentUser.id !== po.requesterId
+              && currentUser.siteIds.includes(po.siteId)
+              && assignedRoles.some(role => role.id === 'ADMIN' || (
+                  role.permissions.includes('approve_requests')
+                  && (!role.maxApprovalLimit || role.maxApprovalLimit <= 0 || (po.totalAmount || 0) <= role.maxApprovalLimit)
+              ));
+      }
+
       // Check Segregation of Duties (SoD)
       if (!hasPermission('override_sod')) {
           const sodEnforced = assignedRoles.some(r => r.enforceSod !== false);
@@ -2682,23 +2697,34 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
 
   const updatePOStatus = async (poId: string, status: POStatus, event: ApprovalEvent) => {
     const existing = pos.find(p => p.id === poId);
-    const isApprovedStatus = (status === 'APPROVED_PENDING_CONCUR' || status === 'APPROVED_PENDING_CONCUR_REQUEST') && existing?.status === 'PENDING_APPROVAL' && event.action === 'APPROVED';
+    const stagedDecision = Boolean(existing?.approvalEscalationStage && (
+        (event.action === 'APPROVED' && status === 'APPROVED_PENDING_CONCUR_REQUEST')
+        || (event.action === 'REJECTED' && status === 'REJECTED')
+    ));
+    const isApprovedStatus = !stagedDecision && (status === 'APPROVED_PENDING_CONCUR' || status === 'APPROVED_PENDING_CONCUR_REQUEST') && existing?.status === 'PENDING_APPROVAL' && event.action === 'APPROVED';
     const nowIso = new Date().toISOString();
     const expiryIso = isApprovedStatus ? new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString() : undefined;
 
-    // Optimistic
-    setPos(prev => prev.map(p => {
-        if (p.id !== poId) return p;
-        return { 
-            ...p, 
-            status, 
-            approvalHistory: [...p.approvalHistory, event],
-            ...(isApprovedStatus ? { approvedAt: nowIso, reservationExpiresAt: expiryIso } : {})
-        };
-    }));
-    
+    if (!stagedDecision) {
+        setPos(prev => prev.map(p => {
+            if (p.id !== poId) return p;
+            return {
+                ...p,
+                status,
+                approvalHistory: [...p.approvalHistory, event],
+                ...(isApprovedStatus ? { approvedAt: nowIso, reservationExpiresAt: expiryIso } : {}),
+            };
+        }));
+    }
+
     // Persist
     try {
+        if (stagedDecision) {
+            await db.decideStagedPOApproval(poId, event.action === 'APPROVED', event.comments);
+            await reloadData(true, true);
+            return;
+        }
+
         const extraUpdates: Record<string, unknown> = {};
         if (isApprovedStatus) {
             extraUpdates.approved_at = nowIso;
