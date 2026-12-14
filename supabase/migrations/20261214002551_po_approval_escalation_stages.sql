@@ -63,11 +63,11 @@ BEGIN
     IF NEW.status = 'PENDING_APPROVAL'
        AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'PENDING_APPROVAL')
     THEN
-        NEW.approval_pending_since := pg_catalog.clock_timestamp();
-        SELECT r.enabled_at INTO NEW.approval_escalation_enabled_at
-        FROM public.po_escalation_stage_routes AS r
-        WHERE r.site_id = NEW.site_id AND r.enabled
-          AND r.enabled_at <= NEW.approval_pending_since;
+        SELECT entry.pending_since, r.enabled_at
+        INTO NEW.approval_pending_since, NEW.approval_escalation_enabled_at
+        FROM (SELECT pg_catalog.clock_timestamp() AS pending_since) AS entry
+        LEFT JOIN public.po_escalation_stage_routes AS r
+          ON r.site_id = NEW.site_id AND r.enabled AND r.enabled_at <= entry.pending_since;
     ELSIF TG_OP = 'INSERT' THEN
         NEW.approval_pending_since := NULL;
         NEW.approval_escalation_enabled_at := NULL;
