@@ -6,7 +6,7 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
 };
 
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 
 async function trySendViaCustomBot(params: {
   supabaseAdmin: ReturnType<typeof createClient>;
@@ -179,7 +179,9 @@ Deno.serve(async (req) => {
     }
 
     const isEscalation =
-      eventType === "PO_ESCALATED_TO_COO" || eventType === "ESCALATION_MANAGER_ALERT";
+      eventType === "PO_ESCALATED_TO_COO" ||
+      eventType === "PO_ESCALATED_48H_INTERMEDIATE" ||
+      eventType === "ESCALATION_MANAGER_ALERT";
 
     let targetUrl = "";
     let resolvedMode: "DIRECT_BOT" | "CHANNEL_WEBHOOK" = "CHANNEL_WEBHOOK";

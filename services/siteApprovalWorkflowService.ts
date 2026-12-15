@@ -208,7 +208,7 @@ export interface SiteApprovalWorkflow {
 export interface ApprovalNotificationRecord {
   id: string;
   idempotency_key: string;
-  event_type: 'SITE_MANAGER_APPROVAL_REQUIRED' | 'REQUESTER_PO_APPROVED' | 'REQUESTER_PO_REJECTED' | 'ESCALATION_MANAGER_ALERT';
+  event_type: 'SITE_MANAGER_APPROVAL_REQUIRED' | 'REQUESTER_PO_APPROVED' | 'REQUESTER_PO_REJECTED' | 'PO_ESCALATED_48H_INTERMEDIATE' | 'ESCALATION_MANAGER_ALERT';
   po_id: string;
   display_id: string;
   site_id: string;
@@ -912,7 +912,12 @@ export class SiteApprovalWorkflowService {
    * Dispatch a safe, idempotent notification preview (Non-sending harness)
    */
   async dispatchSafeNotification(params: {
-    eventType: 'SITE_MANAGER_APPROVAL_REQUIRED' | 'REQUESTER_PO_APPROVED' | 'REQUESTER_PO_REJECTED' | 'ESCALATION_MANAGER_ALERT';
+    eventType:
+      | 'SITE_MANAGER_APPROVAL_REQUIRED'
+      | 'REQUESTER_PO_APPROVED'
+      | 'REQUESTER_PO_REJECTED'
+      | 'PO_ESCALATED_48H_INTERMEDIATE'
+      | 'ESCALATION_MANAGER_ALERT';
     poId: string;
     displayId: string;
     siteId: string;
@@ -989,6 +994,15 @@ export class SiteApprovalWorkflowService {
         </div>
       `;
       teamsTitle = `❌ PO Rejected: ${params.displayId}`;
+    } else if (params.eventType === 'PO_ESCALATED_48H_INTERMEDIATE') {
+      title = `48h Escalation Approval Required: ${params.displayId}`;
+      body = `Purchase Order ${params.displayId} (${params.siteName}) has exceeded 48 hours awaiting Site Manager approval and has been escalated to ${params.recipientName} for intermediate approval.`;
+      emailSubject = `48H ESCALATION: Approval Pending for PO ${params.displayId} (${params.siteName})`;
+      emailBodyHtml = `
+        <p>Dear ${params.recipientName},</p>
+        <p>This is an automated 48-hour escalation alert. Purchase Order <strong>${params.displayId}</strong> at <strong>${params.siteName}</strong> ($${(params.totalAmount || 0).toLocaleString()}) has awaited Site Manager approval for over 48 hours and has been escalated to you for intermediate approval.</p>
+      `;
+      teamsTitle = `⏱️ 48h Escalation Approval Required: ${params.displayId}`;
     } else if (params.eventType === 'ESCALATION_MANAGER_ALERT') {
       title = `SLA Escalation Alert: ${params.displayId}`;
       body = `Purchase Order ${params.displayId} (${params.siteName}) has exceeded the approval response threshold and has been escalated to Executive Management (COO).`;
