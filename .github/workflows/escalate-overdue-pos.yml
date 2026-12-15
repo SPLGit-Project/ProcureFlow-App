@@ -1,8 +1,8 @@
 name: Scheduled 72h PO Escalation Sweep
 
+# Hourly schedule moved to Supabase pg_cron (job 'escalate-overdue-pos-hourly', 17 * * * *).
+# Retained here for manual operator sweeps via workflow_dispatch.
 on:
-  schedule:
-    - cron: '17 * * * *'
   workflow_dispatch:
 
 jobs:
