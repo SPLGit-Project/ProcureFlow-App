@@ -591,6 +591,14 @@ export function evaluateServerSideAuthorization(params: {
  * Main Integration Service: Bridges real AppContext / UI entrypoints to
  * site approval workflows and the durable outbox without sending live staff notifications.
  */
+export interface PoEscalationStageRoute {
+  site_id: string;
+  intermediate_approver_id: string;
+  final_approver_id: string;
+  enabled: boolean;
+  enabled_at: string | null;
+}
+
 export class SiteApprovalIntegrationService {
   private outbox = new DurableNotificationOutboxAdapter();
   private workflowStorage = new SupabaseWorkflowStorageAdapter({
@@ -627,6 +635,46 @@ export class SiteApprovalIntegrationService {
       throw new Error('The saved workflow could not be confirmed. Reload the workflow before trying again.');
     }
     return workflows;
+  }
+
+  async getPersistedEscalationRoutes(): Promise<PoEscalationStageRoute[]> {
+    const supabase = await getSupabaseClient();
+    if (!supabase) return [];
+    const { data, error } = await supabase
+      .from('po_escalation_stage_routes')
+      .select('site_id, intermediate_approver_id, final_approver_id, enabled, enabled_at');
+    if (error) {
+      throw new Error(error.message || 'Could not load 48h/72h escalation routes.');
+    }
+    return (data || []) as PoEscalationStageRoute[];
+  }
+
+  async savePersistedEscalationRoute(params: {
+    siteId: string;
+    intermediateApproverId: string;
+    finalApproverId: string;
+    enabled: boolean;
+  }): Promise<PoEscalationStageRoute> {
+    const supabase = await getSupabaseClient();
+    if (!supabase) {
+      throw new Error('Supabase client is unavailable in this environment.');
+    }
+    const { data, error } = await supabase.rpc('update_po_escalation_stage_route_v1', {
+      p_site_id: params.siteId,
+      p_intermediate_approver_id: params.intermediateApproverId,
+      p_final_approver_id: params.finalApproverId,
+      p_enabled: params.enabled,
+    });
+    if (error || !data) {
+      throw new Error(error?.message || 'Could not save the 48h/72h escalation route.');
+    }
+    return {
+      site_id: data.site_id,
+      intermediate_approver_id: data.intermediate_approver_id,
+      final_approver_id: data.final_approver_id,
+      enabled: Boolean(data.enabled),
+      enabled_at: data.enabled_at ?? null,
+    };
   }
 
   async getLiveWorkflows(): Promise<SiteApprovalWorkflow[]> {

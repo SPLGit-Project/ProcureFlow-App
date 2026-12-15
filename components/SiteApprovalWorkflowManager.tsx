@@ -15,7 +15,8 @@ import {
 } from '../services/siteApprovalWorkflowService';
 import { 
   siteApprovalIntegrationService, 
-  NotificationDispatchMode 
+  NotificationDispatchMode,
+  PoEscalationStageRoute
 } from '../services/siteApprovalIntegrationService';
 
 export const SiteApprovalWorkflowManager: React.FC = () => {
@@ -24,7 +25,9 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<'MATRIX' | 'AUDIT'>('MATRIX');
   const [workflows, setWorkflows] = useState<SiteApprovalWorkflow[]>([]);
+  const [escalationRoutes, setEscalationRoutes] = useState<Record<string, PoEscalationStageRoute>>({});
   const [editingWorkflow, setEditingWorkflow] = useState<SiteApprovalWorkflow | null>(null);
+  const [editingRoute, setEditingRoute] = useState<PoEscalationStageRoute | null>(null);
   const [isEditingModalOpen, setIsEditingModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(true);
@@ -67,10 +70,40 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
     )
   ), [users, roles, editingSiteId]);
   const selectedApprover = eligibleApprovers.find(user => user.id === editingWorkflow?.approval_manager_id);
+  const selectedIntermediateApprover = eligibleApprovers.find(user => user.id === editingRoute?.intermediate_approver_id);
+  const selectedFinalApprover = eligibleApprovers.find(user => user.id === editingRoute?.final_approver_id);
+
+  const escalationValidationError = useMemo(() => {
+    if (!editingWorkflow || !editingRoute) return '';
+    if (!editingRoute.intermediate_approver_id) return 'Please select a 48-hour intermediate escalation approver.';
+    if (!editingRoute.final_approver_id) return 'Please select a 72-hour final escalation approver.';
+    if (editingRoute.intermediate_approver_id === editingRoute.final_approver_id) {
+      return '48-hour intermediate approver and 72-hour final approver must be different users.';
+    }
+    if (editingRoute.intermediate_approver_id === editingWorkflow.approval_manager_id) {
+      return '48-hour intermediate approver must be different from the Site Approval Manager.';
+    }
+    if (editingRoute.final_approver_id === editingWorkflow.approval_manager_id) {
+      return '72-hour final approver must be different from the Site Approval Manager.';
+    }
+    return '';
+  }, [editingWorkflow, editingRoute]);
+
+  const userById = useMemo(() => {
+    const map = new Map<string, (typeof users)[number]>();
+    for (const u of users) map.set(u.id, u);
+    return map;
+  }, [users]);
+
+  const activeEscalationCount = useMemo(
+    () => workflows.filter(wf => escalationRoutes[wf.site_id]?.enabled).length,
+    [workflows, escalationRoutes]
+  );
 
   useEffect(() => {
     setIsEditingModalOpen(false);
     setEditingWorkflow(null);
+    setEditingRoute(null);
     loadData();
   }, [currentUser?.id]);
 
@@ -81,9 +114,17 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
     setAuditLogs(siteApprovalWorkflowService.getAuditLogs());
     setDispatchMode(siteApprovalIntegrationService.getDispatchMode());
     try {
-      setWorkflows(await siteApprovalIntegrationService.getPersistedWorkflows());
+      const [loadedWorkflows, loadedRoutes] = await Promise.all([
+        siteApprovalIntegrationService.getPersistedWorkflows(),
+        siteApprovalIntegrationService.getPersistedEscalationRoutes().catch(() => [] as PoEscalationStageRoute[]),
+      ]);
+      setWorkflows(loadedWorkflows);
+      const routeMap: Record<string, PoEscalationStageRoute> = {};
+      for (const route of loadedRoutes) routeMap[route.site_id] = route;
+      setEscalationRoutes(routeMap);
     } catch {
       setWorkflows([]);
+      setEscalationRoutes({});
       setLoadError('Could not load saved site workflows. Try again.');
     } finally {
       setIsLoading(false);
@@ -134,19 +175,52 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
   const handleOpenEditModal = (siteId: string) => {
     const workflow = workflows.find(row => row.site_id === siteId);
     if (!workflow || !canEditSiteWorkflow) return;
+    const existingRoute = escalationRoutes[siteId];
     setEditingWorkflow(workflow);
+    setEditingRoute(
+      existingRoute
+        ? { ...existingRoute }
+        : {
+            site_id: siteId,
+            intermediate_approver_id: '',
+            final_approver_id: workflow.escalation_manager_id || '',
+            enabled: true,
+            enabled_at: null,
+          }
+    );
     setIsEditingModalOpen(true);
   };
 
   const handleSaveModal = async () => {
     if (!editingWorkflow || !selectedApprover || !currentUser || !canEditSiteWorkflow || isSaving) return;
+    if (editingRoute && escalationValidationError) {
+      error(escalationValidationError);
+      return;
+    }
 
     setIsSaving(true);
     try {
-      const savedWorkflows = await siteApprovalIntegrationService.savePersistedWorkflow(editingWorkflow, currentUser.name);
-      setWorkflows(savedWorkflows);
+      const original = workflows.find(w => w.site_id === editingWorkflow.site_id);
+      const primaryChanged = !original || original.approval_manager_id !== editingWorkflow.approval_manager_id;
+      let latestWorkflows = workflows;
+      if (primaryChanged) {
+        latestWorkflows = await siteApprovalIntegrationService.savePersistedWorkflow(editingWorkflow, currentUser.name);
+      }
+
+      if (editingRoute && editingRoute.intermediate_approver_id && editingRoute.final_approver_id) {
+        const savedRoute = await siteApprovalIntegrationService.savePersistedEscalationRoute({
+          siteId: editingWorkflow.site_id,
+          intermediateApproverId: editingRoute.intermediate_approver_id,
+          finalApproverId: editingRoute.final_approver_id,
+          enabled: editingRoute.enabled,
+        });
+        setEscalationRoutes(prev => ({ ...prev, [savedRoute.site_id]: savedRoute }));
+        latestWorkflows = await siteApprovalIntegrationService.getPersistedWorkflows();
+      }
+
+      setWorkflows(latestWorkflows);
       setIsEditingModalOpen(false);
-      success('Approval workflow for ' + editingWorkflow.site_name + ' saved and persisted.');
+      success('Approval & 48h/72h escalation workflow for ' + editingWorkflow.site_name + ' saved and persisted.');
     } catch (err) {
       error(err instanceof Error ? err.message : 'Could not save the site approval workflow.');
     } finally {
@@ -157,13 +231,21 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
   const filteredWorkflows = useMemo(() => {
     if (!searchQuery.trim()) return workflows;
     const q = searchQuery.toLowerCase();
-    return workflows.filter(w => 
-      w.site_name.toLowerCase().includes(q) ||
-      w.approval_manager_name.toLowerCase().includes(q) ||
-      w.approval_manager_email.toLowerCase().includes(q) ||
-      w.escalation_manager_name.toLowerCase().includes(q)
-    );
-  }, [workflows, searchQuery]);
+    return workflows.filter(w => {
+      const route = escalationRoutes[w.site_id];
+      const intUser = route ? userById.get(route.intermediate_approver_id) : undefined;
+      const finUser = route ? userById.get(route.final_approver_id) : undefined;
+      return (
+        w.site_name.toLowerCase().includes(q) ||
+        w.approval_manager_name.toLowerCase().includes(q) ||
+        w.approval_manager_email.toLowerCase().includes(q) ||
+        w.escalation_manager_name.toLowerCase().includes(q) ||
+        (intUser?.name.toLowerCase().includes(q) ?? false) ||
+        (intUser?.email.toLowerCase().includes(q) ?? false) ||
+        (finUser?.name.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [workflows, searchQuery, escalationRoutes, userById]);
 
   return (
     <div className="space-y-6 animate-fade-in pb-12">
@@ -178,7 +260,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
               Site Approval Workflows & Notifications
             </h1>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-              Designated facility approvers, automated notifications, and 72-hour escalation management across all 11 SPL facilities.
+              Designated facility approvers, automated Teams Bot & In-App notifications, and 48h/72h staged escalation management across all 11 SPL facilities.
             </p>
           </div>
         </div>
@@ -311,7 +393,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
               <span className="text-gray-300 dark:text-gray-600">•</span>
               <span className="flex items-center gap-1.5">
                 <Clock size={13} className="text-sky-500" />
-                <span>72h Escalation to COO Eb</span>
+                <span>48h Intermediate → 72h Final Escalation ({activeEscalationCount}/{workflows.length} active)</span>
               </span>
             </div>
           </div>
@@ -327,7 +409,10 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
           {/* Facility Cards Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredWorkflows.map(wf => {
-              const isMelbourne = wf.site_name.toLowerCase().includes('melbourne');
+              const route = escalationRoutes[wf.site_id];
+              const intermediateUser = route ? userById.get(route.intermediate_approver_id) : undefined;
+              const finalUser = route ? userById.get(route.final_approver_id) : undefined;
+              const isStagedActive = Boolean(route?.enabled);
               const initials = wf.approval_manager_name
                 .split(' ')
                 .map(n => n[0])
@@ -339,21 +424,25 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                 <div
                   key={wf.site_id}
                   className={`rounded-2xl p-5 border transition-all space-y-4 shadow-sm hover:shadow-md ${
-                    isMelbourne
-                      ? 'bg-gradient-to-b from-sky-50/60 to-white dark:from-sky-950/20 dark:to-nocturne border-sky-400/80 dark:border-sky-500/40 ring-1 ring-sky-300 dark:ring-sky-700/50'
+                    isStagedActive
+                      ? 'bg-gradient-to-b from-sky-50/40 to-white dark:from-sky-950/15 dark:to-nocturne border-sky-200 dark:border-sky-500/30'
                       : 'bg-white dark:bg-nocturne border-gray-200 dark:border-white/10'
                   }`}
                 >
                   {/* Facility Title & Header */}
                   <div className="flex items-start justify-between">
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <h3 className="text-sm font-black text-gray-900 dark:text-white">{wf.site_name}</h3>
-                        {isMelbourne && (
-                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-300">
-                            Pilot
-                          </span>
-                        )}
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            isStagedActive
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300'
+                              : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                          }`}
+                        >
+                          {isStagedActive ? '48h/72h Active' : 'Escalation Paused'}
+                        </span>
                       </div>
                       <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono mt-0.5">
                         {wf.site_id.slice(0, 8)}...
@@ -365,7 +454,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                       onClick={() => handleOpenEditModal(wf.site_id)}
                       disabled={!canEditSiteWorkflow || isLoading}
                       className="p-1.5 rounded-lg text-gray-400 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-white/5 transition-colors cursor-pointer disabled:opacity-40"
-                      title={canEditSiteWorkflow ? 'Edit Approver' : 'Requires admin permission'}
+                      title={canEditSiteWorkflow ? 'Edit Approvers & Escalation' : 'Requires admin permission'}
                     >
                       <Edit2 size={14} />
                     </button>
@@ -396,19 +485,22 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Escalation & SLA */}
-                  <div className="pt-2 border-t border-gray-100 dark:border-white/5 space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-gray-500 dark:text-gray-400">Escalates To:</span>
-                      <span className="font-semibold text-gray-900 dark:text-white truncate max-w-[160px]">
-                        {wf.escalation_manager_name || 'Ebrahim Mokhtari (COO)'}
+                  {/* Staged Escalation & SLA */}
+                  <div className="pt-2 border-t border-gray-100 dark:border-white/5 space-y-2 text-xs">
+                    <div className="flex items-center justify-between text-[11px] gap-2">
+                      <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-bold shrink-0">
+                        <Clock size={11} /> 48h Escalation:
+                      </span>
+                      <span className="font-semibold text-gray-900 dark:text-white truncate max-w-[165px]" title={intermediateUser?.email || ''}>
+                        {intermediateUser?.name || 'Not assigned'}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-gray-500 dark:text-gray-400">Escalation SLA:</span>
-                      <span className="inline-flex items-center gap-1 font-bold text-sky-700 dark:text-sky-300">
-                        <Clock size={11} />
-                        {wf.escalation_sla_hours}h {wf.escalation_mode === 'AUTO' ? 'Auto SLA' : 'Manual Mode'}
+                    <div className="flex items-center justify-between text-[11px] gap-2">
+                      <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300 font-bold shrink-0">
+                        <Clock size={11} /> 72h Final:
+                      </span>
+                      <span className="font-semibold text-gray-900 dark:text-white truncate max-w-[165px]" title={finalUser?.email || wf.escalation_manager_email}>
+                        {finalUser?.name || wf.escalation_manager_name || 'Ebrahim Mokhtari (COO)'}
                       </span>
                     </div>
                   </div>
@@ -420,11 +512,14 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 font-bold">
                         <Bell size={10} /> In-App
                       </span>
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300 font-bold">
-                        <Mail size={10} /> Email
-                      </span>
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 dark:bg-purple-950/40 dark:text-purple-300 font-bold">
-                        <MessageSquare size={10} /> Teams
+                        <MessageSquare size={10} /> Teams Bot
+                      </span>
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 dark:bg-white/5 dark:text-gray-400 font-medium"
+                        title="Email escalation notifications are currently on hold"
+                      >
+                        <Mail size={10} /> Email (Hold)
                       </span>
                     </div>
                   </div>
@@ -519,7 +614,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                   <h3 className="text-sm font-bold text-gray-900 dark:text-white">
                     Edit Workflow: {editingWorkflow.site_name}
                   </h3>
-                  <p className="text-[11px] text-gray-500">Choose the approval manager for this site</p>
+                  <p className="text-[11px] text-gray-500">Configure primary (0h), 48h intermediate, and 72h final escalation approvers</p>
                 </div>
               </div>
               <button
@@ -535,7 +630,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
             <div className="space-y-3.5 text-xs">
               <div>
                 <label htmlFor="site-approval-manager" className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
-                  Site Approval Manager
+                  Site Approval Manager (0h Primary)
                 </label>
                 <select
                   id="site-approval-manager"
@@ -567,35 +662,83 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
-                    Escalation Mode
-                  </label>
-                  <p className="text-xs text-gray-600 dark:text-gray-300">
-                    {editingWorkflow.escalation_mode === 'AUTO' ? 'Automatic on SLA' : 'On-demand'}
-                  </p>
-                </div>
+              {editingRoute && (
+                <>
+                  <div>
+                    <label htmlFor="site-intermediate-approver" className="block text-[11px] font-bold text-amber-700 dark:text-amber-300 uppercase mb-1">
+                      48h Intermediate Escalation Approver
+                    </label>
+                    <select
+                      id="site-intermediate-approver"
+                      disabled={isSaving}
+                      value={editingRoute.intermediate_approver_id}
+                      onChange={event => {
+                        setEditingRoute({ ...editingRoute, intermediate_approver_id: event.target.value });
+                      }}
+                      className="w-full bg-gray-50 dark:bg-surface border border-gray-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-gray-900 dark:text-white font-medium"
+                    >
+                      {!selectedIntermediateApprover && (
+                        <option value={editingRoute.intermediate_approver_id} disabled>
+                          {userById.get(editingRoute.intermediate_approver_id)?.name || 'Select a 48h escalation approver'}
+                        </option>
+                      )}
+                      {eligibleApprovers.map(approver => (
+                        <option key={approver.id} value={approver.id}>{approver.name} ({approver.email})</option>
+                      ))}
+                    </select>
+                  </div>
 
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
-                    Escalation SLA (Hours)
-                  </label>
-                  <p className="text-xs text-gray-600 dark:text-gray-300">{editingWorkflow.escalation_sla_hours}</p>
-                </div>
-              </div>
+                  <div>
+                    <label htmlFor="site-final-approver" className="block text-[11px] font-bold text-sky-700 dark:text-sky-300 uppercase mb-1">
+                      72h Final Escalation Approver
+                    </label>
+                    <select
+                      id="site-final-approver"
+                      disabled={isSaving}
+                      value={editingRoute.final_approver_id}
+                      onChange={event => {
+                        setEditingRoute({ ...editingRoute, final_approver_id: event.target.value });
+                      }}
+                      className="w-full bg-gray-50 dark:bg-surface border border-gray-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-gray-900 dark:text-white font-medium"
+                    >
+                      {!selectedFinalApprover && (
+                        <option value={editingRoute.final_approver_id} disabled>
+                          {userById.get(editingRoute.final_approver_id)?.name || editingWorkflow.escalation_manager_name || 'Select a 72h final approver'}
+                        </option>
+                      )}
+                      {eligibleApprovers.map(approver => (
+                        <option key={approver.id} value={approver.id}>{approver.name} ({approver.email})</option>
+                      ))}
+                    </select>
+                  </div>
 
-              <div>
-                <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">
-                  Escalation Target
-                </label>
-                <input
-                  type="text"
-                  disabled
-                  value={`${editingWorkflow.escalation_manager_name} (${editingWorkflow.escalation_manager_email})`}
-                  className="w-full bg-gray-100 dark:bg-white/5 border border-gray-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-gray-500 font-medium cursor-not-allowed"
-                />
-              </div>
+                  <div className="p-3 rounded-xl bg-gray-50 dark:bg-white/5 border border-gray-200 dark:border-white/10 flex items-start gap-2.5">
+                    <input
+                      id="site-staged-escalation-enabled"
+                      type="checkbox"
+                      disabled={isSaving}
+                      checked={editingRoute.enabled}
+                      onChange={event => setEditingRoute({ ...editingRoute, enabled: event.target.checked })}
+                      className="mt-0.5 h-4 w-4 rounded border-gray-300 text-sky-600 focus:ring-sky-500 cursor-pointer"
+                    />
+                    <label htmlFor="site-staged-escalation-enabled" className="cursor-pointer">
+                      <span className="block text-xs font-bold text-gray-900 dark:text-white">
+                        Enable 48h / 72h Automatic Escalation (In-App + Teams Bot)
+                      </span>
+                      <span className="block text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
+                        Only new purchase requests submitted after activation are enrolled (no backlog replay).
+                      </span>
+                    </label>
+                  </div>
+
+                  {escalationValidationError && (
+                    <div role="alert" className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800/40 text-red-700 dark:text-red-300 text-[11px] font-medium flex items-center gap-2">
+                      <AlertCircle size={14} className="shrink-0" />
+                      <span>{escalationValidationError}</span>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
 
             <div className="flex items-center justify-end pt-3 border-t border-gray-100 dark:border-white/10 gap-2">
@@ -610,7 +753,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
               <button
                 type="button"
                 onClick={handleSaveModal}
-                disabled={!selectedApprover || !canEditSiteWorkflow || isSaving}
+                disabled={!selectedApprover || !canEditSiteWorkflow || isSaving || Boolean(editingRoute && escalationValidationError)}
                 className="disabled:opacity-50 px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold shadow-md shadow-sky-500/20 transition-all cursor-pointer flex items-center gap-1.5"
               >
                 <Save size={13} />

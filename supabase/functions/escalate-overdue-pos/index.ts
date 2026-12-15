@@ -8,6 +8,201 @@ const corsHeaders = {
 
 const hour = 60 * 60 * 1000;
 const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const defaultAppBaseUrl = "https://procureflow-app-spl.azurewebsites.net";
+
+type EscalationStage = "INTERMEDIATE" | "FINAL";
+
+function buildEscalationTeamsCard(params: {
+  stage: EscalationStage;
+  poId: string;
+  displayId: string;
+  siteName: string;
+  requesterName: string;
+  totalAmount: number;
+  primaryApproverName: string;
+  recipientName: string;
+  finalApproverName: string;
+}) {
+  const isFinal = params.stage === "FINAL";
+  const appBase = (Deno.env.get("PROCUREFLOW_APP_URL") || defaultAppBaseUrl).replace(/\/+$/, "");
+  const actionUrl = `${appBase}/requests/${encodeURIComponent(params.poId)}`;
+  const formattedTotal = `$${Number(params.totalAmount || 0).toLocaleString("en-AU", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} AUD`;
+  const title = isFinal
+    ? `🚨 72h Final Escalation Approval Required: ${params.displayId}`
+    : `⏱️ 48h Escalation Approval Required: ${params.displayId}`;
+  const subtitle = isFinal
+    ? `${params.siteName} • 72h Final Executive Escalation • ProcureFlow Approvals`
+    : `${params.siteName} • 48h Intermediate Escalation • ProcureFlow Approvals`;
+  const bodyText = isFinal
+    ? `Purchase Order ${params.displayId} for ${params.siteName} (${formattedTotal}) has exceeded 72 hours without approval and has been escalated to ${params.recipientName} for final executive decision.`
+    : `Purchase Order ${params.displayId} for ${params.siteName} (${formattedTotal}) has been awaiting ${params.primaryApproverName}'s approval for over 48 hours and has been escalated to ${params.recipientName} for intermediate approval (72h final escalation: ${params.finalApproverName}).`;
+
+  return {
+    title,
+    card: {
+      type: "message",
+      attachments: [
+        {
+          contentType: "application/vnd.microsoft.card.adaptive",
+          content: {
+            $schema: "http://adaptivecards.io/schemas/adaptive-card.json",
+            type: "AdaptiveCard",
+            version: "1.4",
+            body: [
+              {
+                type: "TextBlock",
+                text: title,
+                weight: "Bolder",
+                size: "Medium",
+                color: isFinal ? "Attention" : "Warning",
+                wrap: true,
+              },
+              {
+                type: "TextBlock",
+                text: subtitle,
+                isSubtle: true,
+                spacing: "None",
+                size: "Small",
+                wrap: true,
+              },
+              {
+                type: "TextBlock",
+                text: bodyText,
+                wrap: true,
+                spacing: "Medium",
+              },
+              {
+                type: "FactSet",
+                spacing: "Medium",
+                facts: [
+                  { title: "PO Reference", value: params.displayId },
+                  { title: "Facility", value: params.siteName },
+                  { title: "Requester", value: params.requesterName || "Site Staff" },
+                  { title: "Total Value", value: formattedTotal },
+                  { title: "Escalation Stage", value: isFinal ? "72h Final Escalation" : "48h Intermediate Escalation" },
+                  { title: "Primary Approver", value: params.primaryApproverName || "Site Approving Manager" },
+                  { title: "Assigned To", value: params.recipientName },
+                ],
+              },
+            ],
+            actions: [
+              {
+                type: "Action.OpenUrl",
+                title: "Review & Approve in ProcureFlow",
+                url: actionUrl,
+              },
+            ],
+          },
+        },
+      ],
+    },
+  };
+}
+
+async function dispatchEscalationTeamsNotification(params: {
+  supabaseAdmin: ReturnType<typeof createClient>;
+  supabaseUrl: string;
+  serviceRoleKey: string;
+  poId: string;
+  siteId: string;
+  stage: EscalationStage;
+}): Promise<"DELIVERED" | "FAILED"> {
+  const { supabaseAdmin, supabaseUrl, serviceRoleKey, poId, siteId, stage } = params;
+  const markNotice = async (status: "DELIVERED" | "FAILED", errorMessage: string | null) => {
+    try {
+      await supabaseAdmin
+        .from("po_escalation_stage_notices")
+        .update({
+          delivery_status: status,
+          delivered_at: status === "DELIVERED" ? new Date().toISOString() : null,
+          delivery_error: errorMessage,
+        })
+        .eq("po_id", poId)
+        .eq("stage", stage)
+        .eq("channel", "TEAMS");
+    } catch {
+      // Notice telemetry update must never fail the sweep after claim commit.
+    }
+  };
+
+  try {
+    const [{ data: po }, { data: wf }] = await Promise.all([
+      supabaseAdmin
+        .from("po_requests")
+        .select("display_id, total_amount, requester_name, assigned_approver_id, approval_escalation_assignee_name")
+        .eq("id", poId)
+        .maybeSingle(),
+      supabaseAdmin
+        .from("site_approval_workflows")
+        .select("site_name, approval_manager_name, escalation_manager_name")
+        .eq("site_id", siteId)
+        .maybeSingle(),
+    ]);
+
+    if (!po?.assigned_approver_id) {
+      await markNotice("FAILED", "Missing assigned escalation approver on PO");
+      return "FAILED";
+    }
+
+    const { data: recipient } = await supabaseAdmin
+      .from("users")
+      .select("name, email")
+      .eq("id", po.assigned_approver_id)
+      .maybeSingle();
+
+    if (!recipient?.email) {
+      await markNotice("FAILED", "Escalation recipient email not found");
+      return "FAILED";
+    }
+
+    const recipientName = recipient.name || po.approval_escalation_assignee_name || "Approving Manager";
+    const displayId = po.display_id || poId;
+    const siteName = wf?.site_name || "SPL Facility";
+    const { title, card } = buildEscalationTeamsCard({
+      stage,
+      poId,
+      displayId,
+      siteName,
+      requesterName: po.requester_name || "Site Staff",
+      totalAmount: Number(po.total_amount || 0),
+      primaryApproverName: wf?.approval_manager_name || "Site Approving Manager",
+      recipientName,
+      finalApproverName: wf?.escalation_manager_name || "Ebrahim Mokhtari",
+    });
+
+    const endpoint = `${supabaseUrl.replace(/\/+$/, "")}/functions/v1/send-teams-notification`;
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${serviceRoleKey}`,
+      },
+      body: JSON.stringify({
+        siteId,
+        poId,
+        recipientEmail: recipient.email,
+        recipientName,
+        eventType: stage === "FINAL" ? "PO_ESCALATED_TO_COO" : "PO_ESCALATED_48H_INTERMEDIATE",
+        title,
+        card,
+      }),
+    });
+
+    if (!resp.ok) {
+      await markNotice("FAILED", `send-teams-notification HTTP ${resp.status}`);
+      return "FAILED";
+    }
+
+    await markNotice("DELIVERED", null);
+    return "DELIVERED";
+  } catch (err: unknown) {
+    await markNotice("FAILED", err instanceof Error ? err.message : "Teams dispatch exception");
+    return "FAILED";
+  }
+}
 
 type SiteRead =
   | { siteId: string; status: "checked"; eligibleCount: number; missingPendingClockCount: number; heldOldEpochCount: number }
@@ -168,6 +363,8 @@ Deno.serve(async (req) => {
 
     let intermediateCount = 0;
     let escalatedCount = 0;
+    let teamsDeliveredCount = 0;
+    let teamsFailedCount = 0;
     const failedClaimSites = new Set<string>();
     const checkedAt = now.toISOString();
     for (const { siteId, orders } of siteClaims) {
@@ -177,9 +374,22 @@ Deno.serve(async (req) => {
           p_site_id: siteId,
           p_checked_at: checkedAt,
         });
-        if (error) failedClaimSites.add(siteId);
-        else if (stage === "INTERMEDIATE") intermediateCount++;
-        else if (stage === "FINAL") escalatedCount++;
+        if (error) {
+          failedClaimSites.add(siteId);
+        } else if (stage === "INTERMEDIATE" || stage === "FINAL") {
+          if (stage === "INTERMEDIATE") intermediateCount++;
+          else escalatedCount++;
+          const teamsResult = await dispatchEscalationTeamsNotification({
+            supabaseAdmin,
+            supabaseUrl,
+            serviceRoleKey,
+            poId: id,
+            siteId,
+            stage,
+          });
+          if (teamsResult === "DELIVERED") teamsDeliveredCount++;
+          else teamsFailedCount++;
+        }
       }
     }
 
@@ -199,6 +409,8 @@ Deno.serve(async (req) => {
       failedClaimSiteCount: failedClaimSites.size,
       intermediateCount,
       escalatedCount,
+      teamsDeliveredCount,
+      teamsFailedCount,
       checkedAt,
     }, { headers: corsHeaders, status: failedClaimSites.size > 0 ? 503 : 200 });
   } catch (err: unknown) {
