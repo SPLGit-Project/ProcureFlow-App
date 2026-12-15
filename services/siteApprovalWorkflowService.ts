@@ -149,7 +149,10 @@ export function buildSafeEmailHtml(params: {
   actionUrl?: string;
   actionLabel?: string;
   facts?: Array<{ label: string; value: string }>;
+  accentColor?: string;
 }): string {
+  const accentColor = params.accentColor || '#0284c7';
+  const cleanHeaderTitle = params.title.replace(/^procureflow\s*[:\-–—|]?\s*/i, '').trim() || params.title;
   const factsHtml = params.facts && params.facts.length > 0
     ? `
       <table style="width: 100%; border-collapse: collapse; margin: 16px 0; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
@@ -165,20 +168,39 @@ export function buildSafeEmailHtml(params: {
 
   return `<!DOCTYPE html>
 <html>
-<body style="margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background-color: #f8fafc;">
-  <div style="max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; padding: 28px;">
-    <div style="margin-bottom: 20px; border-bottom: 1px solid #f1f5f9; padding-bottom: 14px;">
-      <img src="${PROCUREFLOW_LOGO_URL}" alt="ProcureFlow" style="max-height: 32px;" />
-    </div>
-    <h2 style="color: #0f172a; margin-top: 0;">${params.title}</h2>
-    ${params.bodyHtml || ''}
-    ${factsHtml}
-    <div style="margin-top: 24px; text-align: center;">
-      <a href="${params.actionUrl || '#'}" style="display: inline-block; background-color: #0284c7; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 700;">
-        ${params.actionLabel || 'Open in ProcureFlow'}
-      </a>
-    </div>
-  </div>
+<body style="margin: 0; padding: 24px 12px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background-color: #f1f5f9;">
+  <table role="presentation" style="max-width: 600px; width: 100%; margin: 0 auto; border-collapse: collapse; background-color: #ffffff; border-radius: 14px; overflow: hidden; border: 1px solid #e2e8f0;">
+    <tr>
+      <td style="border-top: 4px solid ${accentColor}; background-color: #ffffff; padding: 18px 24px; border-bottom: 1px solid #e2e8f0;">
+        <table role="presentation" style="border-collapse: collapse;">
+          <tr>
+            <td style="vertical-align: middle; padding-right: 14px;">
+              <img src="https://procureflow-app-spl.azurewebsites.net/Procureflow_Logo.png" alt="ProcureFlow" style="height: 28px; width: auto; max-width: 165px; display: block;" />
+            </td>
+            <td style="vertical-align: middle; border-left: 1px solid #cbd5e1; padding-left: 14px;">
+              <span style="font-size: 16px; font-weight: 800; color: #0f172a; letter-spacing: -0.01em;">${cleanHeaderTitle}</span>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding: 24px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+        ${params.bodyHtml || ''}
+        ${factsHtml}
+        <div style="margin-top: 24px; text-align: center;">
+          <a href="${params.actionUrl || '#'}" style="display: inline-block; background-color: #0284c7; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 700;">
+            ${params.actionLabel || 'Open in ProcureFlow'}
+          </a>
+        </div>
+      </td>
+    </tr>
+    <tr>
+      <td style="background-color: #f8fafc; padding: 14px 24px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; text-align: center;">
+        Sent automatically via Procurement@splservices.com.au &bull; SPL ProcureFlow
+      </td>
+    </tr>
+  </table>
 </body>
 </html>`;
 }

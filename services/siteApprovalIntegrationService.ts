@@ -802,76 +802,133 @@ export class SiteApprovalIntegrationService {
       timestamp: new Date().toISOString(),
     });
 
+    const displayId = po.displayId || po.id;
+    const formattedAmount = `$${(po.totalAmount || 0).toLocaleString('en-AU', { minimumFractionDigits: 2 })}`;
     const facts = [
-      { label: 'Requisition ID', value: po.displayId || po.id },
+      { label: 'Requisition ID', value: displayId },
       { label: 'Facility', value: siteDisplayName },
       { label: 'Requester', value: requester?.name || 'Staff Member' },
-      { label: 'Total Value', value: `$${(po.totalAmount || 0).toLocaleString('en-AU', { minimumFractionDigits: 2 })}` },
+      { label: 'Total Value', value: formattedAmount },
     ];
 
     const approvalUrl = `${getAppBaseUrl()}/requests/${po.id}`;
+    const tplVars: Record<string, string> = {
+      po_number: displayId,
+      site_name: siteDisplayName,
+      requester_name: requester?.name || 'Staff Member',
+      supplier_name: (po as any).supplierName || 'Approved Supplier',
+      total_amount: formattedAmount,
+      action_url: approvalUrl,
+      primary_approver_name: siteManagerName,
+      recipient_name: siteManagerName,
+    };
+    const interpolate = (text?: string) =>
+      (text || '').replace(/\{\{(\w+)\}\}/g, (m, k) => (tplVars[k] !== undefined ? tplVars[k] : m));
 
+    let savedTpl: any = null;
+    try {
+      const sb = await getSupabaseClient();
+      if (sb) {
+        const { data } = await sb
+          .from('notification_templates')
+          .select('name, channels')
+          .eq('template_key', 'PO_APPROVAL_REQUEST')
+          .maybeSingle();
+        savedTpl = data || null;
+      }
+    } catch {
+      // Fall back to default copy when offline or in unit tests
+    }
+
+    const emailSubject = savedTpl?.channels?.email?.subject
+      ? interpolate(savedTpl.channels.email.subject)
+      : `PO Approval Required: ${displayId}`;
+    const emailBodyHtml = savedTpl?.channels?.email?.html_body
+      ? interpolate(savedTpl.channels.email.html_body)
+      : `<p>A new purchase requisition has been raised for <strong>${siteDisplayName}</strong> and requires your approval as designated Site Approval Manager.</p>`;
     const emailHtml = buildSafeEmailHtml({
-      title: `PO Approval Required: ${po.displayId || po.id}`,
-      bodyHtml: `<p>A new purchase requisition has been raised for <strong>${siteDisplayName}</strong> and requires your approval as designated Site Approval Manager.</p>`,
-      facts,
+      title: savedTpl?.name || `PO Approval Required: ${displayId}`,
+      bodyHtml: emailBodyHtml,
+      facts: savedTpl?.channels?.email?.html_body ? [] : facts,
       actionUrl: approvalUrl,
-      actionLabel: 'Review Requisition in ProcureFlow',
+      actionLabel: savedTpl?.channels?.email?.cta_label || 'Review Requisition in ProcureFlow',
     });
 
+    const teamsTitle = savedTpl?.channels?.teams?.title
+      ? interpolate(savedTpl.channels.teams.title)
+      : `PO Approval Required: ${displayId}`;
+    const teamsSubtitle = savedTpl?.channels?.teams?.subtitle
+      ? interpolate(savedTpl.channels.teams.subtitle)
+      : `${siteDisplayName} • Assigned Approver Only`;
+    const teamsCta = savedTpl?.channels?.teams?.cta_label
+      ? interpolate(savedTpl.channels.teams.cta_label)
+      : 'Review in ProcureFlow';
     const teamsCard = buildSafeTeamsCard({
-      title: `PO Approval Required: ${po.displayId || po.id}`,
-      subtitle: `${siteDisplayName} • Assigned Approver Only`,
+      title: teamsTitle,
+      subtitle: teamsSubtitle,
       bodyText: `Purchase requisition raised by ${requester?.name || 'Staff Member'} for ${siteDisplayName}. Total: $${(po.totalAmount || 0).toFixed(2)} AUD.`,
       facts: facts.map(f => ({ title: f.label, value: f.value })),
       actionUrl: approvalUrl,
-      actionLabel: 'Review in ProcureFlow',
+      actionLabel: teamsCta,
       mention: { name: siteManagerName, email: siteManagerEmail },
     });
 
+    const inAppTitle = savedTpl?.channels?.in_app?.title
+      ? interpolate(savedTpl.channels.in_app.title)
+      : `Approval Required: ${displayId}`;
+    const inAppBody = savedTpl?.channels?.in_app?.body
+      ? interpolate(savedTpl.channels.in_app.body)
+      : `Requisition ${displayId} ($${(po.totalAmount || 0).toFixed(2)}) requires your review for ${siteDisplayName}.`;
+
     // Enqueue In-App
-    await this.outbox.enqueue({
-      eventType: 'SITE_MANAGER_APPROVAL_REQUIRED',
-      poId: po.id,
-      displayId: po.displayId || po.id,
-      siteId,
-      recipientId: siteManagerId,
-      recipientName: siteManagerName,
-      recipientEmail: siteManagerEmail,
-      channel: 'IN_APP',
-      title: `Approval Required: ${po.displayId || po.id}`,
-      body: `Requisition ${po.displayId || po.id} ($${(po.totalAmount || 0).toFixed(2)}) requires your review for ${siteDisplayName}.`,
-    });
+    if (savedTpl?.channels?.in_app?.enabled !== false) {
+      await this.outbox.enqueue({
+        eventType: 'SITE_MANAGER_APPROVAL_REQUIRED',
+        poId: po.id,
+        displayId,
+        siteId,
+        recipientId: siteManagerId,
+        recipientName: siteManagerName,
+        recipientEmail: siteManagerEmail,
+        channel: 'IN_APP',
+        title: inAppTitle,
+        body: inAppBody,
+      });
+    }
 
     // Enqueue Email (Formatted for Edge Function send-notification-email)
-    await this.outbox.enqueue({
-      eventType: 'SITE_MANAGER_APPROVAL_REQUIRED',
-      poId: po.id,
-      displayId: po.displayId || po.id,
-      siteId,
-      recipientId: siteManagerId,
-      recipientName: siteManagerName,
-      recipientEmail: siteManagerEmail,
-      channel: 'EMAIL',
-      title: `PO Approval Required: ${po.displayId || po.id}`,
-      body: `Requisition ${po.displayId || po.id} requires approval.`,
-      htmlPayload: emailHtml,
-    });
+    if (savedTpl?.channels?.email?.enabled !== false) {
+      await this.outbox.enqueue({
+        eventType: 'SITE_MANAGER_APPROVAL_REQUIRED',
+        poId: po.id,
+        displayId,
+        siteId,
+        recipientId: siteManagerId,
+        recipientName: siteManagerName,
+        recipientEmail: siteManagerEmail,
+        channel: 'EMAIL',
+        title: emailSubject,
+        body: `Requisition ${displayId} requires approval.`,
+        htmlPayload: emailHtml,
+      });
+    }
 
     // Enqueue Teams Adaptive Card v1.4
-    await this.outbox.enqueue({
-      eventType: 'SITE_MANAGER_APPROVAL_REQUIRED',
-      poId: po.id,
-      displayId: po.displayId || po.id,
-      siteId,
-      recipientId: siteManagerId,
-      recipientName: siteManagerName,
-      recipientEmail: siteManagerEmail,
-      channel: 'TEAMS',
-      title: `PO Approval Required: ${po.displayId || po.id}`,
-      body: `Card dispatched to ${siteManagerName}`,
-      teamsCardPayload: teamsCard,
-    });
+    if (savedTpl?.channels?.teams?.enabled !== false) {
+      await this.outbox.enqueue({
+        eventType: 'SITE_MANAGER_APPROVAL_REQUIRED',
+        poId: po.id,
+        displayId,
+        siteId,
+        recipientId: siteManagerId,
+        recipientName: siteManagerName,
+        recipientEmail: siteManagerEmail,
+        channel: 'TEAMS',
+        title: teamsTitle,
+        body: `Card dispatched to ${siteManagerName}`,
+        teamsCardPayload: teamsCard,
+      });
+    }
   }
 
   /**
