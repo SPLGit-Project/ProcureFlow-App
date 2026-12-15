@@ -260,7 +260,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
               Site Approval Workflows & Notifications
             </h1>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-              Designated facility approvers, automated Teams Bot & In-App notifications, and 48h/72h staged escalation management across all 11 SPL facilities.
+              Designated facility approvers, automated In-App, Teams Bot &amp; Email (Procurement@splservices.com.au) notifications, and 48h/72h staged escalation management across all 11 SPL facilities.
             </p>
           </div>
         </div>
@@ -516,10 +516,10 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                         <MessageSquare size={10} /> Teams Bot
                       </span>
                       <span
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 dark:bg-white/5 dark:text-gray-400 font-medium"
-                        title="Email escalation notifications are currently on hold"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300 font-bold"
+                        title="Email alerts sent via Procurement@splservices.com.au"
                       >
-                        <Mail size={10} /> Email (Hold)
+                        <Mail size={10} /> Email
                       </span>
                     </div>
                   </div>
@@ -723,7 +723,7 @@ export const SiteApprovalWorkflowManager: React.FC = () => {
                     />
                     <label htmlFor="site-staged-escalation-enabled" className="cursor-pointer">
                       <span className="block text-xs font-bold text-gray-900 dark:text-white">
-                        Enable 48h / 72h Automatic Escalation (In-App + Teams Bot)
+                        Enable 48h / 72h Automatic Escalation (In-App + Teams Bot + Email)
                       </span>
                       <span className="block text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
                         Only new purchase requests submitted after activation are enrolled (no backlog replay).
