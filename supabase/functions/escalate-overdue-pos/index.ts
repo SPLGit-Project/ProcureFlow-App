@@ -10,8 +10,75 @@ const hour = 60 * 60 * 1000;
 const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const defaultAppBaseUrl = "https://procureflow-app-spl.azurewebsites.net";
 const defaultEscalationSenderEmail = "Procurement@splservices.com.au";
+const procureflowLogoUrl = "https://procureflow-app-spl.azurewebsites.net/Procureflow_Logo.png";
 
 type EscalationStage = "INTERMEDIATE" | "FINAL";
+
+interface SavedNotificationTemplate {
+  template_key: string;
+  name?: string;
+  channels?: {
+    email?: { enabled?: boolean; subject?: string; html_body?: string; cta_label?: string };
+    teams?: { enabled?: boolean; title?: string; subtitle?: string; cta_label?: string; color?: string };
+    in_app?: { enabled?: boolean; title?: string; body?: string; severity?: string };
+  };
+}
+
+function interpolateTemplate(
+  text: string,
+  variables: Record<string, string | number | undefined | null>,
+): string {
+  if (!text) return "";
+  return text.replace(/\{\{(\w+)\}\}/g, (match, key) => {
+    const val = variables[key];
+    return val !== undefined && val !== null ? String(val) : match;
+  });
+}
+
+function stripLeadingProcureFlow(title: string): string {
+  return title.replace(/^procureflow\s*[:\-–—|]?\s*/i, "").trim() || title;
+}
+
+function buildBrandedEmailShell(params: {
+  headerTitle: string;
+  accentColor: string;
+  bodyHtml: string;
+  senderEmail: string;
+}): string {
+  const cleanHeaderTitle = stripLeadingProcureFlow(params.headerTitle);
+  return `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:24px 12px;background-color:#f1f5f9;font-family:'Segoe UI',Arial,sans-serif;color:#1e293b;">
+  <table role="presentation" style="max-width:620px;width:100%;margin:0 auto;border-collapse:collapse;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 4px 12px rgba(15,23,42,0.06);">
+    <tr>
+      <td style="border-top:4px solid ${params.accentColor};background:#ffffff;padding:18px 24px;border-bottom:1px solid #e2e8f0;">
+        <table role="presentation" style="border-collapse:collapse;">
+          <tr>
+            <td style="vertical-align:middle;padding-right:14px;">
+              <img src="${procureflowLogoUrl}" alt="ProcureFlow" style="height:28px;width:auto;max-width:165px;display:block;" />
+            </td>
+            <td style="vertical-align:middle;border-left:1px solid #cbd5e1;padding-left:14px;">
+              <span style="font-size:16px;font-weight:800;color:#0f172a;letter-spacing:-0.01em;">${cleanHeaderTitle}</span>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:24px;color:#1e293b;font-size:14px;line-height:1.6;">
+        ${params.bodyHtml}
+      </td>
+    </tr>
+    <tr>
+      <td style="background:#f8fafc;padding:14px 24px;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;">
+        Sent automatically via ${params.senderEmail} &bull; SPL ProcureFlow
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`.trim();
+}
 
 function buildEscalationTeamsCard(params: {
   stage: EscalationStage;
@@ -23,6 +90,7 @@ function buildEscalationTeamsCard(params: {
   primaryApproverName: string;
   recipientName: string;
   finalApproverName: string;
+  template?: SavedNotificationTemplate | null;
 }) {
   const isFinal = params.stage === "FINAL";
   const appBase = (Deno.env.get("PROCUREFLOW_APP_URL") || defaultAppBaseUrl).replace(/\/+$/, "");
@@ -31,12 +99,30 @@ function buildEscalationTeamsCard(params: {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })} AUD`;
-  const title = isFinal
-    ? `🚨 72h Final Escalation Approval Required: ${params.displayId}`
-    : `⏱️ 48h Escalation Approval Required: ${params.displayId}`;
-  const subtitle = isFinal
-    ? `${params.siteName} • 72h Final Executive Escalation • ProcureFlow Approvals`
-    : `${params.siteName} • 48h Intermediate Escalation • ProcureFlow Approvals`;
+  const vars = {
+    po_number: params.displayId,
+    site_name: params.siteName,
+    requester_name: params.requesterName || "Site Staff",
+    total_amount: formattedTotal,
+    primary_approver_name: params.primaryApproverName || "Site Approving Manager",
+    recipient_name: params.recipientName,
+    final_approver_name: params.finalApproverName,
+    action_url: actionUrl,
+  };
+  const teamsTpl = params.template?.channels?.teams;
+  const title = teamsTpl?.title
+    ? interpolateTemplate(teamsTpl.title, vars)
+    : isFinal
+      ? `🚨 72h Final Escalation Approval Required: ${params.displayId}`
+      : `⏱️ 48h Escalation Approval Required: ${params.displayId}`;
+  const subtitle = teamsTpl?.subtitle
+    ? interpolateTemplate(teamsTpl.subtitle, vars)
+    : isFinal
+      ? `${params.siteName} • 72h Final Executive Escalation • ProcureFlow Approvals`
+      : `${params.siteName} • 48h Intermediate Escalation • ProcureFlow Approvals`;
+  const ctaLabel = teamsTpl?.cta_label
+    ? interpolateTemplate(teamsTpl.cta_label, vars)
+    : "Review & Approve in ProcureFlow";
   const bodyText = isFinal
     ? `Purchase Order ${params.displayId} for ${params.siteName} (${formattedTotal}) has exceeded 72 hours without approval and has been escalated to ${params.recipientName} for final executive decision.`
     : `Purchase Order ${params.displayId} for ${params.siteName} (${formattedTotal}) has been awaiting ${params.primaryApproverName}'s approval for over 48 hours and has been escalated to ${params.recipientName} for intermediate approval (72h final escalation: ${params.finalApproverName}).`;
@@ -92,7 +178,7 @@ function buildEscalationTeamsCard(params: {
             actions: [
               {
                 type: "Action.OpenUrl",
-                title: "Review & Approve in ProcureFlow",
+                title: ctaLabel,
                 url: actionUrl,
               },
             ],
@@ -130,7 +216,8 @@ async function dispatchEscalationTeamsNotification(params: {
   };
 
   try {
-    const [{ data: po }, { data: wf }] = await Promise.all([
+    const templateKey = stage === "FINAL" ? "PO_ESCALATED_72H_FINAL" : "PO_ESCALATED_48H_INTERMEDIATE";
+    const [{ data: po }, { data: wf }, { data: tpl }] = await Promise.all([
       supabaseAdmin
         .from("po_requests")
         .select("display_id, total_amount, requester_name, assigned_approver_id, approval_escalation_assignee_name")
@@ -141,7 +228,17 @@ async function dispatchEscalationTeamsNotification(params: {
         .select("site_name, approval_manager_name, escalation_manager_name")
         .eq("site_id", siteId)
         .maybeSingle(),
+      supabaseAdmin
+        .from("notification_templates")
+        .select("template_key, name, channels")
+        .eq("template_key", templateKey)
+        .maybeSingle(),
     ]);
+
+    if ((tpl as SavedNotificationTemplate | null)?.channels?.teams?.enabled === false) {
+      await markNotice("DELIVERED", null);
+      return "DELIVERED";
+    }
 
     if (!po?.assigned_approver_id) {
       await markNotice("FAILED", "Missing assigned escalation approver on PO");
@@ -172,6 +269,7 @@ async function dispatchEscalationTeamsNotification(params: {
       primaryApproverName: wf?.approval_manager_name || "Site Approving Manager",
       recipientName,
       finalApproverName: wf?.escalation_manager_name || "Ebrahim Mokhtari",
+      template: (tpl as SavedNotificationTemplate | null) || null,
     });
 
     const endpoint = `${supabaseUrl.replace(/\/+$/, "")}/functions/v1/send-teams-notification`;
@@ -215,6 +313,8 @@ function buildEscalationEmailHtml(params: {
   primaryApproverName: string;
   recipientName: string;
   finalApproverName: string;
+  senderEmail: string;
+  template?: SavedNotificationTemplate | null;
 }) {
   const isFinal = params.stage === "FINAL";
   const appBase = (Deno.env.get("PROCUREFLOW_APP_URL") || defaultAppBaseUrl).replace(/\/+$/, "");
@@ -224,24 +324,32 @@ function buildEscalationEmailHtml(params: {
     maximumFractionDigits: 2,
   })} AUD`;
   const accentColor = isFinal ? "#dc2626" : "#d97706";
+  const headerTitle = isFinal ? "Approval Escalation (72h Final)" : "Approval Escalation (48h)";
   const stageLabel = isFinal ? "72-Hour Final Executive Escalation" : "48-Hour Intermediate Escalation";
-  const subject = isFinal
-    ? `72H FINAL ESCALATION: Purchase Order Approval Required — ${params.displayId} (${params.siteName})`
-    : `48H ESCALATION: Purchase Order Approval Required — ${params.displayId} (${params.siteName})`;
-  const introText = isFinal
-    ? `Purchase Order <strong>${params.displayId}</strong> for <strong>${params.siteName}</strong> (${formattedTotal}) has exceeded <strong>72 hours</strong> awaiting approval and has been escalated to you for final executive decision.`
-    : `Purchase Order <strong>${params.displayId}</strong> for <strong>${params.siteName}</strong> (${formattedTotal}) has been awaiting <strong>${params.primaryApproverName}</strong>'s approval for over <strong>48 hours</strong> and has been escalated to you for intermediate approval (72h final escalation: ${params.finalApproverName}).`;
-
-  const html = `
-<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:620px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;background:#ffffff;">
-  <div style="background:${accentColor};color:#ffffff;padding:20px 24px;">
-    <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;opacity:0.9;">ProcureFlow Approval Escalation</div>
-    <h2 style="margin:6px 0 0;font-size:19px;line-height:1.3;">${stageLabel} — ${params.displayId}</h2>
-  </div>
-  <div style="padding:24px;color:#1e293b;font-size:14px;line-height:1.6;">
+  const vars = {
+    po_number: params.displayId,
+    site_name: params.siteName,
+    requester_name: params.requesterName || "Site Staff",
+    total_amount: formattedTotal,
+    primary_approver_name: params.primaryApproverName || "Site Approving Manager",
+    recipient_name: params.recipientName,
+    final_approver_name: params.finalApproverName,
+    action_url: actionUrl,
+  };
+  const emailTpl = params.template?.channels?.email;
+  const subject = emailTpl?.subject
+    ? interpolateTemplate(emailTpl.subject, vars)
+    : isFinal
+      ? `72H FINAL ESCALATION: Purchase Order Approval Required — ${params.displayId} (${params.siteName})`
+      : `48H ESCALATION: Purchase Order Approval Required — ${params.displayId} (${params.siteName})`;
+  const defaultBody = `
     <p style="margin-top:0;">Dear ${params.recipientName},</p>
-    <p>${introText}</p>
-    <table style="width:100%;border-collapse:collapse;margin:18px 0;background:#f8fafc;border-radius:8px;overflow:hidden;">
+    <p>${
+      isFinal
+        ? `Purchase Order <strong>${params.displayId}</strong> for <strong>${params.siteName}</strong> (${formattedTotal}) has exceeded <strong>72 hours</strong> awaiting approval and has been escalated to you for final executive decision.`
+        : `Purchase Order <strong>${params.displayId}</strong> for <strong>${params.siteName}</strong> (${formattedTotal}) has been awaiting <strong>${params.primaryApproverName}</strong>'s approval for over <strong>48 hours</strong> and has been escalated to you for intermediate approval (72h final escalation: ${params.finalApproverName}).`
+    }</p>
+    <table style="width:100%;border-collapse:collapse;margin:18px 0;background:#f8fafc;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;">
       <tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">PO Reference</td><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e2e8f0;">${params.displayId}</td></tr>
       <tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">Facility</td><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e2e8f0;">${params.siteName}</td></tr>
       <tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">Requester</td><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e2e8f0;">${params.requesterName || "Site Staff"}</td></tr>
@@ -251,10 +359,17 @@ function buildEscalationEmailHtml(params: {
     </table>
     <div style="margin:24px 0 8px;">
       <a href="${actionUrl}" style="display:inline-block;background:#0284c7;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:700;font-size:14px;">Review &amp; Approve in ProcureFlow</a>
-    </div>
-    <p style="margin-top:20px;font-size:12px;color:#64748b;">Sent automatically by ProcureFlow via ${defaultEscalationSenderEmail}.</p>
-  </div>
-</div>`.trim();
+    </div>`.trim();
+
+  const bodyHtml = emailTpl?.html_body
+    ? interpolateTemplate(emailTpl.html_body, vars)
+    : defaultBody;
+  const html = buildBrandedEmailShell({
+    headerTitle: params.template?.name || headerTitle,
+    accentColor,
+    bodyHtml,
+    senderEmail: params.senderEmail,
+  });
 
   return { subject, html };
 }
@@ -286,7 +401,8 @@ async function dispatchEscalationEmailNotification(params: {
   };
 
   try {
-    const [{ data: po }, { data: wf }] = await Promise.all([
+    const templateKey = stage === "FINAL" ? "PO_ESCALATED_72H_FINAL" : "PO_ESCALATED_48H_INTERMEDIATE";
+    const [{ data: po }, { data: wf }, { data: tpl }] = await Promise.all([
       supabaseAdmin
         .from("po_requests")
         .select("display_id, total_amount, requester_name, assigned_approver_id, approval_escalation_assignee_name")
@@ -297,7 +413,17 @@ async function dispatchEscalationEmailNotification(params: {
         .select("site_name, approval_manager_name, escalation_manager_name")
         .eq("site_id", siteId)
         .maybeSingle(),
+      supabaseAdmin
+        .from("notification_templates")
+        .select("template_key, name, channels")
+        .eq("template_key", templateKey)
+        .maybeSingle(),
     ]);
+
+    if ((tpl as SavedNotificationTemplate | null)?.channels?.email?.enabled === false) {
+      await markNotice("DELIVERED", null);
+      return "DELIVERED";
+    }
 
     if (!po?.assigned_approver_id) {
       await markNotice("FAILED", "Missing assigned escalation approver on PO");
@@ -329,6 +455,8 @@ async function dispatchEscalationEmailNotification(params: {
       primaryApproverName: wf?.approval_manager_name || "Site Approving Manager",
       recipientName,
       finalApproverName: wf?.escalation_manager_name || "Ebrahim Mokhtari",
+      senderEmail,
+      template: (tpl as SavedNotificationTemplate | null) || null,
     });
 
     const endpoint = `${supabaseUrl.replace(/\/+$/, "")}/functions/v1/send-notification-email`;

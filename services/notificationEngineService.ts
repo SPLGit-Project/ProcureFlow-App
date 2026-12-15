@@ -151,10 +151,13 @@ export function buildEmailHtml(params: {
     actionUrl?: string;
     actionLabel?: string;
     logoUrl?: string;
+    accentColor?: string;
 }): string {
-    const logo = params.logoUrl || PROCUREFLOW_LOGO_URL;
+    const logo = params.logoUrl || 'https://procureflow-app-spl.azurewebsites.net/Procureflow_Logo.png';
     const actionUrl = params.actionUrl || '#';
     const actionLabel = params.actionLabel || 'Open in ProcureFlow';
+    const accentColor = params.accentColor || '#0284c7';
+    const cleanHeaderTitle = params.title.replace(/^procureflow\s*[:\-–—|]?\s*/i, '').trim() || params.title;
 
     const factsHtml = params.facts && params.facts.length > 0 ? `
         <table style="width: 100%; border-collapse: collapse; margin: 20px 0; background-color: #f8fafc; border-radius: 8px; overflow: hidden; border: 1px solid #e2e8f0;">
@@ -178,23 +181,31 @@ export function buildEmailHtml(params: {
     <table role="presentation" style="width: 100%; border-collapse: collapse; background-color: #f1f5f9; padding: 30px 12px;">
         <tr>
             <td align="center">
-                <table role="presentation" style="max-width: 600px; width: 100%; background-color: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.06); border: 1px solid #e2e8f0;">
-                    <!-- Main Body Content with In-Body Logo at the Top -->
+                <table role="presentation" style="max-width: 600px; width: 100%; background-color: #ffffff; border-radius: 14px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.06); border: 1px solid #e2e8f0;">
+                    <!-- Branded Inline Logo + Title Header -->
                     <tr>
-                        <td style="padding: 36px 36px 28px 36px;">
-                            <!-- ProcureFlow Logo at top of body -->
-                            <div style="margin-bottom: 24px; padding-bottom: 18px; border-bottom: 1px solid #f1f5f9;">
-                                <img src="${logo}" alt="ProcureFlow" style="max-height: 34px; width: auto; max-width: 200px; display: block;" />
-                            </div>
-                            <h1 style="margin: 0 0 16px 0; font-size: 20px; font-weight: 800; color: #0f172a; line-height: 1.3;">
-                                ${params.title}
-                            </h1>
+                        <td style="border-top: 4px solid ${accentColor}; background-color: #ffffff; padding: 18px 28px; border-bottom: 1px solid #e2e8f0;">
+                            <table role="presentation" style="border-collapse: collapse;">
+                                <tr>
+                                    <td style="vertical-align: middle; padding-right: 14px;">
+                                        <img src="${logo}" alt="ProcureFlow" style="height: 28px; width: auto; max-width: 165px; display: block;" />
+                                    </td>
+                                    <td style="vertical-align: middle; border-left: 1px solid #cbd5e1; padding-left: 14px;">
+                                        <span style="font-size: 16px; font-weight: 800; color: #0f172a; letter-spacing: -0.01em; line-height: 1.25;">${cleanHeaderTitle}</span>
+                                    </td>
+                                </tr>
+                            </table>
+                        </td>
+                    </tr>
+                    <!-- Main Body Content -->
+                    <tr>
+                        <td style="padding: 28px 28px 24px 28px;">
                             <div style="font-size: 14px; line-height: 1.6; color: #334155;">
                                 ${params.bodyHtml || ''}
                             </div>
                             ${factsHtml}
                             <!-- Action Button -->
-                            <div style="margin-top: 28px; text-align: center;">
+                            <div style="margin-top: 24px; text-align: center;">
                                 <a href="${actionUrl}" style="display: inline-block; background-color: #0284c7; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 10px; font-weight: 700; font-size: 14px; box-shadow: 0 2px 6px rgba(2,132,199,0.35);">
                                     ${actionLabel} &rarr;
                                 </a>
@@ -203,9 +214,8 @@ export function buildEmailHtml(params: {
                     </tr>
                     <!-- Footer -->
                     <tr>
-                        <td style="background-color: #f8fafc; padding: 20px 32px; text-align: center; font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0;">
-                            <p style="margin: 0 0 6px 0; font-weight: 600; color: #64748b;">ProcureFlow Enterprise Procurement & Item Management</p>
-                            <p style="margin: 0;">This is an automated notification from SPL ProcureFlow. Do not reply directly to this email.</p>
+                        <td style="background-color: #f8fafc; padding: 16px 28px; text-align: center; font-size: 12px; color: #64748b; border-top: 1px solid #e2e8f0;">
+                            <p style="margin: 0;">Sent automatically via Procurement@splservices.com.au &bull; SPL ProcureFlow</p>
                         </td>
                     </tr>
                 </table>

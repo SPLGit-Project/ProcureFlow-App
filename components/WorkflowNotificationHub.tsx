@@ -165,9 +165,12 @@ export const WorkflowNotificationHub: React.FC = () => {
     }, [templates, selectedTemplateKey]);
 
     const sampleVariables: Record<string, string> = {
-        po_number: 'PO-2026-0842',
+        po_number: 'POR-202612-000142',
         requester_name: 'Sarah Connor',
         supplier_name: 'Pacific Linen Supplies Pty Ltd',
+        primary_approver_name: 'Matthew Mancuso',
+        recipient_name: 'Shohan Kumarapperuma',
+        final_approver_name: 'Ebrahim Mokhtari',
         total_amount: '$4,850.00',
         site_name: 'Melbourne Distribution Hub',
         item_description: 'Standard Bath Towel 650GSM White',
@@ -469,9 +472,9 @@ export const WorkflowNotificationHub: React.FC = () => {
             const { data, error: sendErr } = await supabase.functions.invoke('send-notification-email', {
                 body: {
                     to: testEmailRecipient,
-                    subject: 'ProcureFlow Notification: Purchase Order PO-2026-9042 Awaiting Approval',
+                    subject: 'Approval Notification: Purchase Order PO-2026-9042 Awaiting Approval',
                     html: emailHtml,
-                    from_email: 'aaron.bell@splservices.com.au'
+                    from_email: 'Procurement@splservices.com.au'
                 }
             });
 
@@ -977,36 +980,41 @@ export const WorkflowNotificationHub: React.FC = () => {
                                     <div className="bg-gray-50 dark:bg-white/5 p-4 rounded-2xl border border-gray-200/80 dark:border-white/5 min-h-[380px] flex flex-col justify-center">
                                         {previewChannel === 'EMAIL' && activeTemplate.channels.email && (
                                             <div className="w-full bg-white dark:bg-[#15171e] rounded-2xl shadow-sm border border-gray-200 dark:border-white/10 overflow-hidden">
-                                                <div className="p-3 bg-gray-100 dark:bg-white/5 border-b border-gray-200 dark:border-white/10 text-xs text-gray-500 flex items-center gap-2">
-                                                    <span className="font-bold text-gray-700 dark:text-gray-300">Subject:</span>
-                                                    <span className="font-semibold text-gray-900 dark:text-white">{interpolateTemplate(activeTemplate.channels.email.subject, sampleVariables)}</span>
+                                                <div className="p-3 bg-gray-100 dark:bg-white/5 border-b border-gray-200 dark:border-white/10 text-xs text-gray-500 flex flex-wrap items-center justify-between gap-2">
+                                                    <div className="flex items-center gap-2 min-w-0">
+                                                        <span className="font-bold text-gray-700 dark:text-gray-300">Subject:</span>
+                                                        <span className="font-semibold text-gray-900 dark:text-white truncate">{interpolateTemplate(activeTemplate.channels.email.subject, sampleVariables)}</span>
+                                                    </div>
+                                                    <span className="text-[11px] font-mono text-sky-700 dark:text-sky-300">From: Procurement@splservices.com.au</span>
+                                                </div>
+                                                {/* Polished Inline Logo + Title Header Bar (matches live sent email) */}
+                                                <div
+                                                    className="px-6 py-4 bg-white dark:bg-[#1a1d26] border-b border-gray-200 dark:border-white/10 flex items-center gap-3.5"
+                                                    style={{
+                                                        borderTop: `4px solid #${activeTemplate.channels.teams?.color || '0284c7'}`
+                                                    }}
+                                                >
+                                                    <img
+                                                        src="/Procureflow_Logo.png"
+                                                        alt="ProcureFlow"
+                                                        className="h-7 max-w-[165px] object-contain shrink-0"
+                                                        onError={(e) => { (e.currentTarget as HTMLImageElement).src = PROCUREFLOW_LOGO_URL; }}
+                                                    />
+                                                    <span className="h-6 w-px bg-gray-300 dark:bg-white/20 shrink-0" />
+                                                    <span className="text-sm font-extrabold text-gray-900 dark:text-white tracking-tight">
+                                                        {activeTemplate.name.replace(/^procureflow\s*[:\-–—|]?\s*/i, '')}
+                                                    </span>
                                                 </div>
                                                 <div className="p-6">
-                                                    {/* In-Body Logo Header */}
-                                                    <div className="mb-5 pb-4 border-b border-gray-100 dark:border-white/10">
-                                                        <img 
-                                                            src="/Procureflow_Logo.png" 
-                                                            alt="ProcureFlow Logo" 
-                                                            className="h-8 max-w-[190px] object-contain"
-                                                            onError={(e) => { (e.currentTarget as HTMLImageElement).src = PROCUREFLOW_LOGO_URL; }}
-                                                        />
-                                                    </div>
-                                                    <div 
+                                                    <div
                                                         className="prose prose-sm dark:prose-invert max-w-none text-gray-800 dark:text-gray-200"
                                                         dangerouslySetInnerHTML={{
                                                             __html: interpolateTemplate(activeTemplate.channels.email.html_body, sampleVariables)
                                                         }}
                                                     />
                                                 </div>
-                                                <div className="p-4 bg-gray-50 dark:bg-white/[0.02] border-t border-gray-100 dark:border-white/5 text-center">
-                                                    <a 
-                                                        href={`${window.location.origin}/requests`}
-                                                        target="_blank"
-                                                        rel="noreferrer"
-                                                        className="inline-flex items-center gap-1.5 px-6 py-2.5 bg-[#0284c7] text-white text-xs font-bold rounded-xl shadow-md hover:bg-[#0369a1] transition-colors"
-                                                    >
-                                                        Open in ProcureFlow &rarr;
-                                                    </a>
+                                                <div className="px-6 py-3 bg-gray-50 dark:bg-white/[0.02] border-t border-gray-100 dark:border-white/5 text-center text-[11px] text-gray-500 dark:text-gray-400">
+                                                    Sent automatically via Procurement@splservices.com.au &bull; SPL ProcureFlow
                                                 </div>
                                             </div>
                                         )}
