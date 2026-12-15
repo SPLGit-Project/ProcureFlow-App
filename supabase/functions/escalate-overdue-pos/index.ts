@@ -9,6 +9,7 @@ const corsHeaders = {
 const hour = 60 * 60 * 1000;
 const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const defaultAppBaseUrl = "https://procureflow-app-spl.azurewebsites.net";
+const defaultEscalationSenderEmail = "Procurement@splservices.com.au";
 
 type EscalationStage = "INTERMEDIATE" | "FINAL";
 
@@ -204,6 +205,160 @@ async function dispatchEscalationTeamsNotification(params: {
   }
 }
 
+function buildEscalationEmailHtml(params: {
+  stage: EscalationStage;
+  poId: string;
+  displayId: string;
+  siteName: string;
+  requesterName: string;
+  totalAmount: number;
+  primaryApproverName: string;
+  recipientName: string;
+  finalApproverName: string;
+}) {
+  const isFinal = params.stage === "FINAL";
+  const appBase = (Deno.env.get("PROCUREFLOW_APP_URL") || defaultAppBaseUrl).replace(/\/+$/, "");
+  const actionUrl = `${appBase}/requests/${encodeURIComponent(params.poId)}`;
+  const formattedTotal = `$${Number(params.totalAmount || 0).toLocaleString("en-AU", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} AUD`;
+  const accentColor = isFinal ? "#dc2626" : "#d97706";
+  const stageLabel = isFinal ? "72-Hour Final Executive Escalation" : "48-Hour Intermediate Escalation";
+  const subject = isFinal
+    ? `72H FINAL ESCALATION: Purchase Order Approval Required — ${params.displayId} (${params.siteName})`
+    : `48H ESCALATION: Purchase Order Approval Required — ${params.displayId} (${params.siteName})`;
+  const introText = isFinal
+    ? `Purchase Order <strong>${params.displayId}</strong> for <strong>${params.siteName}</strong> (${formattedTotal}) has exceeded <strong>72 hours</strong> awaiting approval and has been escalated to you for final executive decision.`
+    : `Purchase Order <strong>${params.displayId}</strong> for <strong>${params.siteName}</strong> (${formattedTotal}) has been awaiting <strong>${params.primaryApproverName}</strong>'s approval for over <strong>48 hours</strong> and has been escalated to you for intermediate approval (72h final escalation: ${params.finalApproverName}).`;
+
+  const html = `
+<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:620px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;background:#ffffff;">
+  <div style="background:${accentColor};color:#ffffff;padding:20px 24px;">
+    <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;opacity:0.9;">ProcureFlow Approval Escalation</div>
+    <h2 style="margin:6px 0 0;font-size:19px;line-height:1.3;">${stageLabel} — ${params.displayId}</h2>
+  </div>
+  <div style="padding:24px;color:#1e293b;font-size:14px;line-height:1.6;">
+    <p style="margin-top:0;">Dear ${params.recipientName},</p>
+    <p>${introText}</p>
+    <table style="width:100%;border-collapse:collapse;margin:18px 0;background:#f8fafc;border-radius:8px;overflow:hidden;">
+      <tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">PO Reference</td><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e2e8f0;">${params.displayId}</td></tr>
+      <tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">Facility</td><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e2e8f0;">${params.siteName}</td></tr>
+      <tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">Requester</td><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e2e8f0;">${params.requesterName || "Site Staff"}</td></tr>
+      <tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">Total Value</td><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e2e8f0;">${formattedTotal}</td></tr>
+      <tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">Primary Approver</td><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e2e8f0;">${params.primaryApproverName || "Site Approving Manager"}</td></tr>
+      <tr><td style="padding:8px 12px;color:#64748b;">Escalation Stage</td><td style="padding:8px 12px;font-weight:700;color:${accentColor};">${stageLabel}</td></tr>
+    </table>
+    <div style="margin:24px 0 8px;">
+      <a href="${actionUrl}" style="display:inline-block;background:#0284c7;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:700;font-size:14px;">Review &amp; Approve in ProcureFlow</a>
+    </div>
+    <p style="margin-top:20px;font-size:12px;color:#64748b;">Sent automatically by ProcureFlow via ${defaultEscalationSenderEmail}.</p>
+  </div>
+</div>`.trim();
+
+  return { subject, html };
+}
+
+async function dispatchEscalationEmailNotification(params: {
+  supabaseAdmin: ReturnType<typeof createClient>;
+  supabaseUrl: string;
+  serviceRoleKey: string;
+  poId: string;
+  siteId: string;
+  stage: EscalationStage;
+}): Promise<"DELIVERED" | "FAILED"> {
+  const { supabaseAdmin, supabaseUrl, serviceRoleKey, poId, siteId, stage } = params;
+  const markNotice = async (status: "DELIVERED" | "FAILED", errorMessage: string | null) => {
+    try {
+      await supabaseAdmin
+        .from("po_escalation_stage_notices")
+        .update({
+          delivery_status: status,
+          delivered_at: status === "DELIVERED" ? new Date().toISOString() : null,
+          delivery_error: errorMessage,
+        })
+        .eq("po_id", poId)
+        .eq("stage", stage)
+        .eq("channel", "EMAIL");
+    } catch {
+      // Notice telemetry update must never fail the sweep after claim commit.
+    }
+  };
+
+  try {
+    const [{ data: po }, { data: wf }] = await Promise.all([
+      supabaseAdmin
+        .from("po_requests")
+        .select("display_id, total_amount, requester_name, assigned_approver_id, approval_escalation_assignee_name")
+        .eq("id", poId)
+        .maybeSingle(),
+      supabaseAdmin
+        .from("site_approval_workflows")
+        .select("site_name, approval_manager_name, escalation_manager_name")
+        .eq("site_id", siteId)
+        .maybeSingle(),
+    ]);
+
+    if (!po?.assigned_approver_id) {
+      await markNotice("FAILED", "Missing assigned escalation approver on PO");
+      return "FAILED";
+    }
+
+    const { data: recipient } = await supabaseAdmin
+      .from("users")
+      .select("name, email")
+      .eq("id", po.assigned_approver_id)
+      .maybeSingle();
+
+    if (!recipient?.email) {
+      await markNotice("FAILED", "Escalation recipient email not found");
+      return "FAILED";
+    }
+
+    const recipientName = recipient.name || po.approval_escalation_assignee_name || "Approving Manager";
+    const displayId = po.display_id || poId;
+    const siteName = wf?.site_name || "SPL Facility";
+    const senderEmail = Deno.env.get("SYSTEM_SENDER_EMAIL") || defaultEscalationSenderEmail;
+    const { subject, html } = buildEscalationEmailHtml({
+      stage,
+      poId,
+      displayId,
+      siteName,
+      requesterName: po.requester_name || "Site Staff",
+      totalAmount: Number(po.total_amount || 0),
+      primaryApproverName: wf?.approval_manager_name || "Site Approving Manager",
+      recipientName,
+      finalApproverName: wf?.escalation_manager_name || "Ebrahim Mokhtari",
+    });
+
+    const endpoint = `${supabaseUrl.replace(/\/+$/, "")}/functions/v1/send-notification-email`;
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${serviceRoleKey}`,
+      },
+      body: JSON.stringify({
+        to: recipient.email,
+        from_email: senderEmail,
+        subject,
+        html,
+      }),
+    });
+
+    if (!resp.ok) {
+      await markNotice("FAILED", `send-notification-email HTTP ${resp.status}`);
+      return "FAILED";
+    }
+
+    await markNotice("DELIVERED", null);
+    return "DELIVERED";
+  } catch (err: unknown) {
+    await markNotice("FAILED", err instanceof Error ? err.message : "Email dispatch exception");
+    return "FAILED";
+  }
+}
+
 type SiteRead =
   | { siteId: string; status: "checked"; eligibleCount: number; missingPendingClockCount: number; heldOldEpochCount: number }
   | { siteId: string; status: "excluded" | "paused" | "read_failed" };
@@ -365,6 +520,8 @@ Deno.serve(async (req) => {
     let escalatedCount = 0;
     let teamsDeliveredCount = 0;
     let teamsFailedCount = 0;
+    let emailDeliveredCount = 0;
+    let emailFailedCount = 0;
     const failedClaimSites = new Set<string>();
     const checkedAt = now.toISOString();
     for (const { siteId, orders } of siteClaims) {
@@ -379,16 +536,28 @@ Deno.serve(async (req) => {
         } else if (stage === "INTERMEDIATE" || stage === "FINAL") {
           if (stage === "INTERMEDIATE") intermediateCount++;
           else escalatedCount++;
-          const teamsResult = await dispatchEscalationTeamsNotification({
-            supabaseAdmin,
-            supabaseUrl,
-            serviceRoleKey,
-            poId: id,
-            siteId,
-            stage,
-          });
+          const [teamsResult, emailResult] = await Promise.all([
+            dispatchEscalationTeamsNotification({
+              supabaseAdmin,
+              supabaseUrl,
+              serviceRoleKey,
+              poId: id,
+              siteId,
+              stage,
+            }),
+            dispatchEscalationEmailNotification({
+              supabaseAdmin,
+              supabaseUrl,
+              serviceRoleKey,
+              poId: id,
+              siteId,
+              stage,
+            }),
+          ]);
           if (teamsResult === "DELIVERED") teamsDeliveredCount++;
           else teamsFailedCount++;
+          if (emailResult === "DELIVERED") emailDeliveredCount++;
+          else emailFailedCount++;
         }
       }
     }
@@ -411,6 +580,8 @@ Deno.serve(async (req) => {
       escalatedCount,
       teamsDeliveredCount,
       teamsFailedCount,
+      emailDeliveredCount,
+      emailFailedCount,
       checkedAt,
     }, { headers: corsHeaders, status: failedClaimSites.size > 0 ? 503 : 200 });
   } catch (err: unknown) {

@@ -344,6 +344,7 @@ export class DurableNotificationOutboxAdapter {
             const { error: edgeErr } = await sb.functions.invoke('send-notification-email', {
               body: {
                 to: params.recipientEmail,
+                from_email: 'Procurement@splservices.com.au',
                 subject: params.title,
                 html: params.htmlPayload || `<p>${params.body}</p>`,
               },

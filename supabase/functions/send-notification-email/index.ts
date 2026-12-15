@@ -6,7 +6,7 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
 }
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 
 console.log(`send-notification-email function v${VERSION} initialized.`);
 
@@ -65,7 +65,7 @@ Deno.serve(async (req) => {
     const clientSecret = Deno.env.get('AZURE_CLIENT_SECRET');
     const envSender = Deno.env.get('SYSTEM_SENDER_EMAIL');
 
-    const senderToUse = from_email || envSender || 'aaron.bell@splservices.com.au';
+    const senderToUse = from_email || envSender || 'Procurement@splservices.com.au';
 
     if (!tenantId || !clientId || !clientSecret) {
       throw new Error("Email service misconfigured: Missing Azure tenant secrets (AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET).");
