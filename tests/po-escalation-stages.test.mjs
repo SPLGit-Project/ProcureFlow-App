@@ -344,16 +344,18 @@ test('a manager-raised request routes at pending insert and only the alternate c
 
 test('both draft submission overloads route a manager request once when it enters pending', async t => {
   const db = await fixture(t);
-  for (const [id, sql, params, expectedAudit, actor] of [
-    [203, 'SELECT public.submit_draft_po($1::uuid)', [order(203)], [], manager],
-    [204, 'SELECT public.submit_draft_po($1, $2, $3)', [order(204), 'Fixture manager', '2025-01-10'], [{ action: 'SUBMITTED' }], manager],
-    [214, 'SELECT public.submit_draft_po($1, $2, $3)', [order(214), 'Fixture administrator', '2025-01-10'], [{ action: 'SUBMITTED' }], unrelatedAdmin],
+  for (const [id, sql, params, expectedAudit] of [
+    [203, 'SELECT public.submit_draft_po($1::uuid)', [order(203)], []],
+    [204, 'SELECT public.submit_draft_po($1, $2, $3)', [order(204), 'Fixture manager', '2025-01-10'], [{ action: 'SUBMITTED' }]],
   ]) {
     await addOrder(db, id, 96, { status: 'DRAFT', buyer: manager });
     const draft = await readPendingOrder(db, id);
     assert.equal(draft.approval_pending_since, null);
     assert.equal(draft.approval_escalation_stage, null);
-    await asRole(db, 'authenticated', actor, () => db.query(sql, params));
+    await assert.rejects(asRole(db, 'authenticated', unrelatedAdmin, () => db.query(sql, params)),
+      error => error.code === '42501' && /must sign in and submit their own request/.test(error.message));
+    assert.equal((await readPendingOrder(db, id)).status, 'DRAFT');
+    await asRole(db, 'authenticated', manager, () => db.query(sql, params));
     const routed = await assertManagerRequestRouted(db, id);
     assert.deepEqual(routed.created_at, draft.created_at);
     const started = new Date(routed.approval_pending_since);
@@ -371,7 +373,7 @@ test('the normal atomic creation RPC routes a manager request together with its 
   const lines = [{ id: order(211), item_id: item, sku: 'FIXTURE-SKU', item_name: 'Fixture item', quantity_ordered: 1, unit_price: 50, total_price: 50 }];
   await assert.rejects(asRole(db, 'authenticated', requester, () =>
     db.query('SELECT public.create_po_atomic($1, $2, $3, $4)', [order(id), header, lines, null])),
-    error => error.code === '42501' && /submitted by its requester or an authorised draft administrator/.test(error.message));
+    error => error.code === '42501' && /must sign in and submit their own request/.test(error.message));
   assert.equal(await readPendingOrder(db, id), undefined);
   assert.equal((await db.query('SELECT count(*)::int AS count FROM public.user_notifications')).rows[0].count, 0);
 

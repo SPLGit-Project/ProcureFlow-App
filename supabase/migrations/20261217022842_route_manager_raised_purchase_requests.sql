@@ -74,7 +74,7 @@ BEGIN
         RAISE EXCEPTION 'The requester of a staged request is read-only' USING ERRCODE = '42501';
     END IF;
 
-    IF NEW.status <> 'PENDING_APPROVAL'
+    IF NEW.status IS DISTINCT FROM 'PENDING_APPROVAL'
        OR (TG_OP = 'UPDATE' AND OLD.status = 'PENDING_APPROVAL'
            AND NEW.site_id IS NOT DISTINCT FROM OLD.site_id
            AND NEW.requester_id IS NOT DISTINCT FROM OLD.requester_id)
@@ -88,16 +88,10 @@ BEGIN
         -- additional routing action to the actual approved requester and site.
         IF NOT EXISTS (
             SELECT 1 FROM public.users AS requester
-            WHERE requester.id = NEW.requester_id AND requester.auth_user_id IS NOT NULL
+            WHERE requester.id = NEW.requester_id AND requester.auth_user_id = auth.uid()
               AND requester.status = 'APPROVED' AND NEW.site_id::text = ANY (requester.site_ids)
-              AND (
-                  requester.auth_user_id = auth.uid()
-                  OR (TG_OP = 'UPDATE' AND OLD.status = 'DRAFT'
-                      AND OLD.requester_id = NEW.requester_id AND OLD.site_id = NEW.site_id
-                      AND public.is_admin())
-              )
         ) THEN
-            RAISE EXCEPTION 'This manager request must be submitted by its requester or an authorised draft administrator'
+            RAISE EXCEPTION 'The site approval manager must sign in and submit their own request'
                 USING ERRCODE = '42501';
         END IF;
         NEW.assigned_approver_id := v_alternate.id;
