@@ -783,25 +783,70 @@ export class SiteApprovalIntegrationService {
   /**
    * Called when a requisition is submitted (e.g. from POCreate or AppContext.createPO)
    */
-  async onRequisitionCreated(po: PORequest, requester: User | null): Promise<void> {
-    if (!po) return;
+  async onRequisitionCreated(po: PORequest, submitter: User | null): Promise<boolean> {
+    const sb = await getSupabaseClient();
+    let submission = {
+      display_id: po.displayId,
+      site_id: po.siteId,
+      requester_id: po.requesterId,
+      status: po.status,
+      assigned_approver_id: po.routingAssignedApproverId,
+      approval_escalation_stage: po.approvalEscalationStage,
+    };
 
-    const siteId = po.siteId || '44444444-4444-4444-8444-444444444444';
-    const workflow = await this.resolveWorkflowForSite(siteId);
+    if (sb) {
+      const { data, error } = await sb.from('po_requests')
+        .select('display_id, site_id, requester_id, status, assigned_approver_id, approval_escalation_stage')
+        .eq('id', po.id)
+        .maybeSingle();
+      if (error || !data || data.requester_id !== po.requesterId) return false;
+      submission = data;
+    }
 
-    const siteDisplayName = (po as any).siteName || workflow?.site_name || 'SPL Facility';
-    const siteManagerName = workflow?.approval_manager_name || 'Site Manager';
-    const siteManagerEmail = workflow?.approval_manager_email || 'site.manager@splservices.com.au';
-    const siteManagerId = workflow?.approval_manager_id || 'site_mgr_' + siteId.slice(0, 8);
+    // The database owns notices for protected assignments, including immediate self-approval diversions.
+    const { site_id: siteId, requester_id: requesterId, assigned_approver_id: assignedId } = submission;
+    if (submission.status !== 'PENDING_APPROVAL' || submission.approval_escalation_stage || !siteId || !requesterId) {
+      return false;
+    }
+
+    let workflow: SiteApprovalWorkflow | null;
+    if (sb) {
+      const { data, error } = await sb.from('site_approval_workflows')
+        .select('site_name, approval_manager_id, approval_manager_name, approval_manager_email, is_active')
+        .eq('site_id', siteId)
+        .eq('is_active', true)
+        .maybeSingle();
+      if (error) return false;
+      workflow = data;
+    } else {
+      workflow = await this.resolveWorkflowForSite(siteId);
+    }
+
+    const siteManagerId = workflow?.approval_manager_id;
+    const siteManagerEmail = workflow?.approval_manager_email?.trim();
+    const requesterProfile = submitter?.id === requesterId ? submitter : null;
+    const requesterEmail = requesterProfile?.email?.trim().toLowerCase();
+    if (siteManagerId === requesterId
+      || (requesterEmail && siteManagerEmail?.toLowerCase() === requesterEmail)
+      || (assignedId && assignedId !== siteManagerId)) {
+      return false;
+    }
+    // A known ordinary submission can still use its generic PO_CREATED rules.
+    if (!workflow?.is_active || !siteManagerId || !siteManagerEmail) return true;
+
+    const requesterName = po.requesterName || requesterProfile?.name || 'Staff Member';
+    const siteDisplayName = workflow.site_name;
+    const siteManagerName = workflow.approval_manager_name;
+    const displayId = submission.display_id || po.id;
 
     siteApprovalWorkflowService.logAudit({
       po_id: po.id,
-      display_id: po.displayId || po.id,
+      display_id: displayId,
       site_id: siteId,
       action: 'ROUTED_TO_SITE_MANAGER',
-      actor_id: requester?.id || 'anonymous_requester',
-      actor_name: requester?.name || 'Requester',
-      actor_role: requester?.role || 'SITE_USER',
+      actor_id: submitter?.id || 'anonymous_requester',
+      actor_name: submitter?.name || 'Requester',
+      actor_role: submitter?.role || 'SITE_USER',
       details: {
         totalAmount: po.totalAmount,
         site: siteDisplayName,
@@ -811,12 +856,11 @@ export class SiteApprovalIntegrationService {
       timestamp: new Date().toISOString(),
     });
 
-    const displayId = po.displayId || po.id;
     const formattedAmount = `$${(po.totalAmount || 0).toLocaleString('en-AU', { minimumFractionDigits: 2 })}`;
     const facts = [
       { label: 'Requisition ID', value: displayId },
       { label: 'Facility', value: siteDisplayName },
-      { label: 'Requester', value: requester?.name || 'Staff Member' },
+      { label: 'Requester', value: requesterName },
       { label: 'Total Value', value: formattedAmount },
     ];
 
@@ -824,7 +868,7 @@ export class SiteApprovalIntegrationService {
     const tplVars: Record<string, string> = {
       po_number: displayId,
       site_name: siteDisplayName,
-      requester_name: requester?.name || 'Staff Member',
+      requester_name: requesterName,
       supplier_name: (po as any).supplierName || 'Approved Supplier',
       total_amount: formattedAmount,
       action_url: approvalUrl,
@@ -836,7 +880,6 @@ export class SiteApprovalIntegrationService {
 
     let savedTpl: any = null;
     try {
-      const sb = await getSupabaseClient();
       if (sb) {
         const { data } = await sb
           .from('notification_templates')
@@ -875,7 +918,7 @@ export class SiteApprovalIntegrationService {
     const teamsCard = buildSafeTeamsCard({
       title: teamsTitle,
       subtitle: teamsSubtitle,
-      bodyText: `Purchase requisition raised by ${requester?.name || 'Staff Member'} for ${siteDisplayName}. Total: $${(po.totalAmount || 0).toFixed(2)} AUD.`,
+      bodyText: `Purchase requisition raised by ${requesterName} for ${siteDisplayName}. Total: $${(po.totalAmount || 0).toFixed(2)} AUD.`,
       facts: facts.map(f => ({ title: f.label, value: f.value })),
       actionUrl: approvalUrl,
       actionLabel: teamsCta,
@@ -938,6 +981,7 @@ export class SiteApprovalIntegrationService {
         teamsCardPayload: teamsCard,
       });
     }
+    return true;
   }
 
   /**
