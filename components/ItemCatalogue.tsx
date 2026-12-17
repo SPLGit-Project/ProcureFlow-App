@@ -17,7 +17,7 @@ import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
-import { useToast } from './ToastNotification';
+import { ToastContainer, useToast } from './ToastNotification';
 import { Item, ItemPriceOption } from '../types.ts';
 
 // ── Raw DB row type (snake_case from Supabase) ────────────────────────────────
@@ -403,7 +403,7 @@ export default function ItemCatalogue() {
     authSessionId,
     isLoadingData,
   } = useApp();
-  const { success, error: showError } = useToast();
+  const { toasts, dismissToast, success, error: showError } = useToast();
 
   // ── Data (direct Supabase query — unfiltered, full table access) ─────────
   const [items, setItems] = useState<ItemRow[]>([]);
@@ -1734,6 +1734,7 @@ export default function ItemCatalogue() {
           </div>
         </div>
       )}
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
