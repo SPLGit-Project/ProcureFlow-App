@@ -9,11 +9,13 @@ const ts = require('typescript');
 const migrationDir = new URL('../supabase/migrations/', import.meta.url);
 const readMigration = (name) => readFile(new URL(name, migrationDir), 'utf8');
 const migration = await readMigration('20261214002551_po_approval_escalation_stages.sql');
+const managerRoutingMigration = await readMigration('20261217022842_route_manager_raised_purchase_requests.sql');
 const knownRls = await readMigration('20261125000000_strict_site_approver_and_coo_rls.sql');
 const stockMigration = await readMigration('20261006034116_stock_schema_compatibility.sql');
 const capacityHelper = stockMigration.slice(0, stockMigration.indexOf('CREATE OR REPLACE FUNCTION private.get_supplier_stock_allocations()'));
 assert.match(capacityHelper, /CREATE OR REPLACE FUNCTION private\.assert_reservation_capacity\(p_po_id uuid\)/);
 const submitDraft = await readMigration('20260603043206_submit_draft_po_atomic.sql');
+const createAtomic = await readMigration('20260924050905_add_non_default_supplier_fields.sql');
 const draftSupport = await readMigration('20260603041929_draft_po_support.sql');
 const submitDraftWithoutHistory = draftSupport.match(/CREATE OR REPLACE FUNCTION public\.submit_draft_po\(p_request_id uuid\)[\s\S]*?\$\$;/)[0];
 const roleMigration = await readMigration('20260525000000_fix_admin_role_assignments.sql');
@@ -37,7 +39,7 @@ const intermediate = 3;
 const final = 4;
 const unrelatedAdmin = 5;
 
-async function fixture(t, { authScopedNotifications = false, legacyPendingOrderId } = {}) {
+async function fixture(t, { authScopedNotifications = false, legacyPendingOrderId, legacyManagerOrderIds = [] } = {}) {
   const db = new PGlite();
   t.after(() => db.close());
   await db.exec(`
@@ -45,6 +47,8 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
     CREATE ROLE authenticated;
     CREATE ROLE service_role BYPASSRLS;
     CREATE SCHEMA auth;
+    CREATE SCHEMA extensions;
+    CREATE FUNCTION extensions.uuid_generate_v4() RETURNS uuid LANGUAGE sql AS 'SELECT gen_random_uuid()';
     CREATE TABLE auth.users (id uuid PRIMARY KEY);
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS
       'SELECT nullif(current_setting(''request.jwt.claim.sub'', true), '''')::uuid';
@@ -67,15 +71,19 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
     );
     CREATE TABLE public.po_requests (
       id uuid PRIMARY KEY, display_id text, site_id uuid REFERENCES public.sites(id), status text NOT NULL,
-      requester_id uuid REFERENCES public.users(id), created_at timestamptz NOT NULL, updated_at timestamptz,
+      requester_id uuid REFERENCES public.users(id), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz,
       escalated_at timestamptz, assigned_approver_id uuid, approved_at timestamptz, reservation_expires_at timestamptz,
       rejection_reason text, total_amount numeric, supplier_id uuid REFERENCES public.suppliers(id),
-      request_date timestamptz, concur_linked_at timestamptz, concur_request_number text, concur_po_number text
+      request_date timestamptz, concur_linked_at timestamptz, concur_request_number text, concur_po_number text,
+      subtotal_amount numeric, tax_total_amount numeric, total_amount_inc_gst numeric,
+      customer_name text, reason_for_request text, comments text
     );
     CREATE TABLE public.po_lines (
       po_request_id uuid REFERENCES public.po_requests(id), item_id uuid NOT NULL, sku text NOT NULL,
       quantity_ordered numeric NOT NULL, quantity_received numeric NOT NULL DEFAULT 0,
-      is_force_closed boolean NOT NULL DEFAULT false, concur_po_number text
+      is_force_closed boolean NOT NULL DEFAULT false, concur_po_number text,
+      id uuid, item_name text, unit_price numeric, total_price numeric, tax_code text,
+      tax_rate numeric, tax_amount numeric, total_price_inc_gst numeric, need_by_date date
     );
     CREATE SCHEMA private;
     CREATE FUNCTION private.stock_supplier_key(name text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower(name)';
@@ -99,7 +107,10 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
     );
     ALTER TABLE public.po_requests ENABLE ROW LEVEL SECURITY;
     GRANT SELECT ON public.users, public.roles, public.site_approval_workflows TO authenticated;
-    GRANT SELECT, UPDATE ON public.po_requests TO authenticated;
+    GRANT SELECT, INSERT, UPDATE ON public.po_requests TO authenticated;
+    GRANT INSERT ON public.po_lines TO authenticated;
+    CREATE POLICY fixture_requester_insert ON public.po_requests FOR INSERT TO authenticated
+      WITH CHECK (EXISTS (SELECT 1 FROM public.users u WHERE u.id = requester_id AND u.auth_user_id = auth.uid()));
     INSERT INTO public.roles (id) VALUES ('ADMIN'), ('SITE_MANAGER'), ('SITE_USER');
   `);
   await db.exec(`
@@ -121,6 +132,7 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
   await db.exec(isAdminFunction);
   await db.exec(submitDraftWithoutHistory);
   await db.exec(submitDraft);
+  await db.exec(createAtomic);
   await db.query('INSERT INTO public.sites VALUES ($1), ($2)', [site, disabledSite]);
   await db.query("INSERT INTO public.suppliers VALUES ($1, 'Fixture Supplier')", [supplier]);
   for (const [id, role] of [[requester, 'SITE_USER'], [manager, 'SITE_MANAGER'], [intermediate, 'ADMIN'], [final, 'ADMIN'], [unrelatedAdmin, 'ADMIN']]) {
@@ -140,12 +152,16 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
   if (legacyPendingOrderId !== undefined) {
     await addOrder(db, legacyPendingOrderId, 96, { useServerPendingClock: true });
   }
+  for (const id of legacyManagerOrderIds) {
+    await addOrder(db, id, 96, { buyer: manager, useServerPendingClock: true });
+  }
   await db.exec(migration);
   await db.query(`
     INSERT INTO public.po_escalation_stage_routes (site_id, intermediate_approver_id, final_approver_id, enabled)
     VALUES ($1, $3, $4, true), ($2, $3, $4, DEFAULT)
   `, [site, disabledSite, user(intermediate), user(final)]);
   await seedRouteActivation(db, site, enabledAt);
+  await db.exec(managerRoutingMigration);
   return db;
 }
 
@@ -214,10 +230,41 @@ async function decide(db, id, actor, approved) {
 async function readPendingOrder(db, id) {
   const { rows } = await db.query(`
     SELECT status, created_at, approval_pending_since, approval_escalation_enabled_at, approval_escalation_stage,
-           assigned_approver_id, statement_timestamp() AS server_time
+           assigned_approver_id, approval_escalation_assignee_name, escalated_at, statement_timestamp() AS server_time
     FROM public.po_requests WHERE id = $1
   `, [order(id)]);
   return rows[0];
+}
+
+async function assertManagerRequestRouted(db, id) {
+  const routed = await readPendingOrder(db, id);
+  assert.equal(routed.status, 'PENDING_APPROVAL');
+  assert.equal(routed.approval_escalation_stage, 'INTERMEDIATE');
+  assert.equal(routed.assigned_approver_id, user(intermediate));
+  assert.equal(routed.approval_escalation_assignee_name, 'Fixture ' + intermediate);
+  assert.equal(routed.escalated_at, null);
+
+  const notices = await db.query(`
+    SELECT stage, channel, recipient_id, delivery_status
+    FROM public.po_escalation_stage_notices WHERE po_id = $1
+  `, [order(id)]);
+  assert.deepEqual(notices.rows, [{
+    stage: 'INTERMEDIATE', channel: 'IN_APP', recipient_id: user(intermediate), delivery_status: 'DELIVERED',
+  }]);
+
+  const actionUrl = '/requests/' + order(id);
+  const inbox = () => db.query(`
+    SELECT user_id, po_stage_recipient_auth_id, action_url, is_read
+    FROM public.user_notifications WHERE action_url = $1
+  `, [actionUrl]);
+  const receipt = [{
+    user_id: user(intermediate), po_stage_recipient_auth_id: identity(intermediate), action_url: actionUrl, is_read: false,
+  }];
+  assert.deepEqual((await inbox()).rows, receipt);
+  assert.deepEqual((await asRole(db, 'authenticated', intermediate, inbox)).rows, receipt);
+  assert.deepEqual((await asRole(db, 'authenticated', manager, inbox)).rows, []);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM public.site_workflow_notification_outbox WHERE po_id = $1', [order(id)])).rows[0].count, 0);
+  return routed;
 }
 
 test('submitting an old saved draft starts approval and cannot send it directly to the final approver', async t => {
@@ -261,6 +308,172 @@ test('the original one-argument draft submission timestamps approval without nee
   const audit = await db.query('SELECT action FROM public.po_approvals WHERE po_request_id = $1', [order(id)]);
   assert.deepEqual(audit.rows, []);
   assert.equal(await claim(db, id, new Date(submitted.server_time)), null);
+});
+
+test('a manager-raised request routes at pending insert and only the alternate can decide', async t => {
+  const db = await fixture(t);
+  const id = 201;
+  await asRole(db, 'authenticated', manager, () => addOrder(db, id, 96, { buyer: manager, useServerPendingClock: true }));
+  const routed = await assertManagerRequestRouted(db, id);
+  assert.ok(new Date(routed.approval_pending_since) > new Date(routed.created_at));
+  assert.equal(new Date(routed.approval_escalation_enabled_at).toISOString(), enabledAt.toISOString());
+
+  const ordinary = 202;
+  await addOrder(db, ordinary, 96, { useServerPendingClock: true });
+  const ordinaryPending = await readPendingOrder(db, ordinary);
+  assert.equal(ordinaryPending.approval_escalation_stage, null);
+  assert.equal(ordinaryPending.assigned_approver_id, null);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM public.user_notifications')).rows[0].count, 1);
+
+  for (const wrongActor of [manager, requester, final, unrelatedAdmin]) {
+    await assert.rejects(decide(db, id, wrongActor, true), /Staged approval is unavailable/);
+  }
+  await assert.rejects(
+    asRole(db, 'authenticated', manager, () => db.query(
+      "UPDATE public.po_requests SET status = 'APPROVED_PENDING_CONCUR_REQUEST' WHERE id = $1", [order(id)],
+    )),
+    /Use the staged approval decision|row-level security/,
+  );
+  const approval = await decide(db, id, intermediate, true);
+  assert.equal(approval.status, 'APPROVED_PENDING_CONCUR_REQUEST');
+  assert.equal(new Date(approval.reservation_expires_at) - new Date(approval.approved_at), 48 * hour);
+  assert.deepEqual((await db.query('SELECT approver_id, action FROM public.po_approvals WHERE po_request_id = $1', [order(id)])).rows,
+    [{ approver_id: user(intermediate), action: 'APPROVED' }]);
+  await assert.rejects(decide(db, id, intermediate, true), /Staged approval is unavailable/);
+});
+
+test('both draft submission overloads route a manager request once when it enters pending', async t => {
+  const db = await fixture(t);
+  for (const [id, sql, params, expectedAudit, actor] of [
+    [203, 'SELECT public.submit_draft_po($1::uuid)', [order(203)], [], manager],
+    [204, 'SELECT public.submit_draft_po($1, $2, $3)', [order(204), 'Fixture manager', '2025-01-10'], [{ action: 'SUBMITTED' }], manager],
+    [214, 'SELECT public.submit_draft_po($1, $2, $3)', [order(214), 'Fixture administrator', '2025-01-10'], [{ action: 'SUBMITTED' }], unrelatedAdmin],
+  ]) {
+    await addOrder(db, id, 96, { status: 'DRAFT', buyer: manager });
+    const draft = await readPendingOrder(db, id);
+    assert.equal(draft.approval_pending_since, null);
+    assert.equal(draft.approval_escalation_stage, null);
+    await asRole(db, 'authenticated', actor, () => db.query(sql, params));
+    const routed = await assertManagerRequestRouted(db, id);
+    assert.deepEqual(routed.created_at, draft.created_at);
+    const started = new Date(routed.approval_pending_since);
+    assert.ok(started >= new Date(draft.server_time) && started <= new Date(routed.server_time));
+    assert.deepEqual((await db.query('SELECT action FROM public.po_approvals WHERE po_request_id = $1', [order(id)])).rows, expectedAudit);
+    await assert.rejects(asRole(db, 'authenticated', manager, () => db.query(sql, params)), /Request is not a draft/);
+    await assertManagerRequestRouted(db, id);
+  }
+});
+
+test('the normal atomic creation RPC routes a manager request together with its purchase line', async t => {
+  const db = await fixture(t);
+  const id = 210;
+  const header = { requester_id: user(manager), site_id: site, supplier_id: supplier, total_amount: 50 };
+  const lines = [{ id: order(211), item_id: item, sku: 'FIXTURE-SKU', item_name: 'Fixture item', quantity_ordered: 1, unit_price: 50, total_price: 50 }];
+  await assert.rejects(asRole(db, 'authenticated', requester, () =>
+    db.query('SELECT public.create_po_atomic($1, $2, $3, $4)', [order(id), header, lines, null])),
+    error => error.code === '42501' && /submitted by its requester or an authorised draft administrator/.test(error.message));
+  assert.equal(await readPendingOrder(db, id), undefined);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM public.user_notifications')).rows[0].count, 0);
+
+  await asRole(db, 'authenticated', manager, () =>
+    db.query('SELECT public.create_po_atomic($1, $2, $3, $4)', [order(id), header, lines, null]));
+  await assertManagerRequestRouted(db, id);
+  assert.deepEqual((await db.query('SELECT item_id, sku FROM public.po_lines WHERE po_request_id = $1', [order(id)])).rows,
+    [{ item_id: item, sku: 'FIXTURE-SKU' }]);
+});
+
+test('a disabled sweep still permits the configured independent manager but a missing route blocks submission', async t => {
+  const db = await fixture(t);
+  const id = 205;
+  await asRole(db, 'authenticated', manager, () => addOrder(db, id, 96, {
+    orderSite: disabledSite, buyer: manager, useServerPendingClock: true,
+  }));
+  await seedPendingClock(db, id, new Date(now.valueOf() - 96 * hour));
+  const routed = await assertManagerRequestRouted(db, id);
+  assert.equal(routed.approval_escalation_enabled_at, null);
+  await assert.rejects(claim(db, id, now, disabledSite), /route is disabled or missing/);
+  assert.equal((await decide(db, id, intermediate, false)).status, 'REJECTED');
+
+  await db.query('DELETE FROM public.po_escalation_stage_routes WHERE site_id = $1', [disabledSite]);
+  const noRoute = 206;
+  await addOrder(db, noRoute, 96, { orderSite: disabledSite, buyer: manager, status: 'DRAFT' });
+  await assert.rejects(asRole(db, 'authenticated', manager, () =>
+    db.query('SELECT public.submit_draft_po($1::uuid)', [order(noRoute)])), /no eligible alternate is configured/);
+  const draft = await readPendingOrder(db, noRoute);
+  assert.equal(draft.status, 'DRAFT');
+  assert.equal(draft.approval_pending_since, null);
+  assert.equal(draft.assigned_approver_id, null);
+  const noDirectRoute = 212;
+  await assert.rejects(asRole(db, 'authenticated', manager, () => addOrder(db, noDirectRoute, 96, {
+    orderSite: disabledSite, buyer: manager, useServerPendingClock: true,
+  })), /no eligible alternate is configured/);
+  assert.equal(await readPendingOrder(db, noDirectRoute), undefined);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM public.po_escalation_stage_notices')).rows[0].count, 1);
+});
+
+test('an immediate manager-request handoff keeps the original final SLA and cannot send the 48-hour stage twice', async t => {
+  const db = await fixture(t);
+  const id = 207;
+  await asRole(db, 'authenticated', manager, () => addOrder(db, id, 72, { buyer: manager, useServerPendingClock: true }));
+  await seedPendingClock(db, id, new Date(now.valueOf() - 72 * hour));
+  const before = await assertManagerRequestRouted(db, id);
+  const pending = new Date(before.approval_pending_since);
+  for (const elapsed of [48 * hour, 48 * hour + 1, 72 * hour]) {
+    assert.equal(await claim(db, id, new Date(pending.valueOf() + elapsed)), null);
+  }
+  await assertManagerRequestRouted(db, id);
+  assert.equal(await claim(db, id, new Date(pending.valueOf() + 72 * hour + 1)), 'FINAL');
+  assert.equal(await claim(db, id, later), null);
+  const after = await readPendingOrder(db, id);
+  assert.equal(after.status, 'ESCALATED');
+  assert.equal(after.assigned_approver_id, user(final));
+  assert.deepEqual(after.approval_pending_since, before.approval_pending_since);
+  assert.deepEqual(after.approval_escalation_enabled_at, before.approval_escalation_enabled_at);
+  const notices = await db.query(`
+    SELECT stage, channel, delivery_status FROM public.po_escalation_stage_notices
+    WHERE po_id = $1 ORDER BY stage, channel
+  `, [order(id)]);
+  assert.deepEqual(notices.rows, [
+    { stage: 'FINAL', channel: 'EMAIL', delivery_status: 'HELD' },
+    { stage: 'FINAL', channel: 'IN_APP', delivery_status: 'DELIVERED' },
+    { stage: 'FINAL', channel: 'TEAMS', delivery_status: 'HELD' },
+    { stage: 'INTERMEDIATE', channel: 'IN_APP', delivery_status: 'DELIVERED' },
+  ]);
+});
+
+test('owner repair binds one old request to the exact requester and alternate without changing its clock or replaying its notice', async t => {
+  const [id, other] = [208, 209];
+  const db = await fixture(t, { legacyManagerOrderIds: [id, other] });
+  await seedPendingClock(db, id, new Date(now.valueOf() - 96 * hour));
+  const before = await readPendingOrder(db, id);
+  assert.equal(before.approval_escalation_stage, null);
+  assert.equal(before.assigned_approver_id, null);
+  assert.equal(before.approval_escalation_enabled_at, null);
+  assert.ok(before.approval_pending_since);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM public.user_notifications')).rows[0].count, 0);
+
+  const call = async (siteId = site, buyer = manager, approver = intermediate) => (await db.query(`
+    SELECT private.repair_manager_raised_po_v1($1, $2, $3, $4) AS repaired
+  `, [order(id), siteId, user(buyer), user(approver)])).rows[0].repaired;
+  for (const [role, actor] of [['service_role', null], ['authenticated', unrelatedAdmin]]) {
+    await assert.rejects(asRole(db, role, actor, call), error => error.code === '42501');
+  }
+  assert.equal(await call(disabledSite), false);
+  assert.equal(await call(site, requester), false);
+  assert.equal(await call(site, manager, final), false);
+  assert.equal(await call(), true);
+  const repaired = await assertManagerRequestRouted(db, id);
+  assert.deepEqual(repaired.approval_pending_since, before.approval_pending_since);
+  assert.deepEqual(repaired.approval_escalation_enabled_at, before.approval_escalation_enabled_at);
+  assert.equal(await claim(db, id, now), null);
+  assert.equal(await call(), false);
+  await assertManagerRequestRouted(db, id);
+  const untouched = await readPendingOrder(db, other);
+  assert.equal(untouched.approval_pending_since, null);
+  assert.equal(untouched.approval_escalation_stage, null);
+  assert.equal(untouched.assigned_approver_id, null);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM public.user_notifications')).rows[0].count, 1);
+  assert.equal((await decide(db, id, intermediate, false)).status, 'REJECTED');
 });
 
 test('direct pending entry and genuine unstaged re-entry stamp the server time while ordinary edits preserve it', async t => {
