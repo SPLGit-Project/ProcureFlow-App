@@ -10,6 +10,9 @@ const migrationDir = new URL('../supabase/migrations/', import.meta.url);
 const readMigration = (name) => readFile(new URL(name, migrationDir), 'utf8');
 const migration = await readMigration('20261214002551_po_approval_escalation_stages.sql');
 const managerRoutingMigration = await readMigration('20261217022842_route_manager_raised_purchase_requests.sql');
+const originalNotifications = await readMigration('20260504092157_create_user_notifications_table.sql');
+const workflowNotifications = await readMigration('20260831131124_20260901000000_workflow_notification_platform.sql');
+const compatibleNotificationSchema = await readMigration('20261217032859_reconcile_staged_notification_recipient_schema.sql');
 const knownRls = await readMigration('20261125000000_strict_site_approver_and_coo_rls.sql');
 const stockMigration = await readMigration('20261006034116_stock_schema_compatibility.sql');
 const capacityHelper = stockMigration.slice(0, stockMigration.indexOf('CREATE OR REPLACE FUNCTION private.get_supplier_stock_allocations()'));
@@ -38,8 +41,14 @@ const manager = 2;
 const intermediate = 3;
 const final = 4;
 const unrelatedAdmin = 5;
+function testAcrossNotificationSchemas(name, run) {
+  test(name + ' (production-shaped)', t => run(t, {}));
+  test(name + ' (migration-built)', t => run(t, { authScopedNotifications: true }));
+}
 
-async function fixture(t, { authScopedNotifications = false, legacyPendingOrderId, legacyManagerOrderIds = [] } = {}) {
+async function fixture(t, {
+  authScopedNotifications = false, reconcileNotifications = true, legacyPendingOrderId, legacyManagerOrderIds = [],
+} = {}) {
   const db = new PGlite();
   t.after(() => db.close());
   await db.exec(`
@@ -92,10 +101,6 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
     LANGUAGE sql STABLE AS
     'SELECT now(), p_item_id::text, ARRAY[p_item_id], lower(s.name), ''FIXTURE-SKU'', 100::numeric
      FROM public.suppliers AS s WHERE s.id = p_supplier_id';
-    CREATE TABLE public.user_notifications (
-      user_id uuid NOT NULL, title text NOT NULL, message text NOT NULL, category text NOT NULL,
-      severity text NOT NULL, is_read boolean NOT NULL, action_url text NOT NULL, created_at timestamptz NOT NULL
-    );
     CREATE TABLE public.site_workflow_notification_outbox (
       idempotency_key text PRIMARY KEY, po_id uuid, display_id text, site_id uuid NOT NULL, recipient_id text NOT NULL,
       recipient_name text NOT NULL, recipient_email text NOT NULL, channel text NOT NULL, status text NOT NULL,
@@ -113,18 +118,22 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
       WITH CHECK (EXISTS (SELECT 1 FROM public.users u WHERE u.id = requester_id AND u.auth_user_id = auth.uid()));
     INSERT INTO public.roles (id) VALUES ('ADMIN'), ('SITE_MANAGER'), ('SITE_USER');
   `);
-  await db.exec(`
-    ALTER TABLE public.user_notifications ENABLE ROW LEVEL SECURITY;
-    CREATE POLICY fixture_notification_own_select ON public.user_notifications
-      FOR SELECT TO authenticated USING (user_id = auth.uid());
-    CREATE POLICY fixture_notification_allow_all ON public.user_notifications
-      FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
-    GRANT SELECT, UPDATE, INSERT, DELETE ON public.user_notifications TO anon, authenticated;
-  `);
   if (authScopedNotifications) {
+    await db.exec(originalNotifications);
+    await db.exec(workflowNotifications);
+  } else {
     await db.exec(`
-      ALTER TABLE public.user_notifications
-        ADD CONSTRAINT user_notifications_user_id_auth_fk FOREIGN KEY (user_id) REFERENCES auth.users(id);
+      CREATE TABLE public.user_notifications (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid NOT NULL, title text NOT NULL,
+        message text NOT NULL, category text NOT NULL, severity text NOT NULL, is_read boolean NOT NULL,
+        action_url text NOT NULL, created_at timestamptz NOT NULL
+      );
+      ALTER TABLE public.user_notifications ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY fixture_notification_own_select ON public.user_notifications
+        FOR SELECT TO authenticated USING (user_id = auth.uid());
+      CREATE POLICY fixture_notification_allow_all ON public.user_notifications
+        FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+      GRANT SELECT, UPDATE, INSERT, DELETE ON public.user_notifications TO anon, authenticated;
     `);
   }
   await db.exec(knownRls);
@@ -162,6 +171,7 @@ async function fixture(t, { authScopedNotifications = false, legacyPendingOrderI
   `, [site, disabledSite, user(intermediate), user(final)]);
   await seedRouteActivation(db, site, enabledAt);
   await db.exec(managerRoutingMigration);
+  if (reconcileNotifications) await db.exec(compatibleNotificationSchema);
   return db;
 }
 
@@ -255,14 +265,17 @@ async function assertManagerRequestRouted(db, id) {
   const actionUrl = '/requests/' + order(id);
   const inbox = () => db.query(`
     SELECT user_id, po_stage_recipient_auth_id, action_url, is_read
-    FROM public.user_notifications WHERE action_url = $1
-  `, [actionUrl]);
+    FROM public.user_notifications WHERE action_url = $1 AND user_id = $2
+  `, [actionUrl, user(intermediate)]);
   const receipt = [{
     user_id: user(intermediate), po_stage_recipient_auth_id: identity(intermediate), action_url: actionUrl, is_read: false,
   }];
   assert.deepEqual((await inbox()).rows, receipt);
   assert.deepEqual((await asRole(db, 'authenticated', intermediate, inbox)).rows, receipt);
-  assert.deepEqual((await asRole(db, 'authenticated', manager, inbox)).rows, []);
+  for (const actor of [manager, requester, final, unrelatedAdmin]) {
+    assert.deepEqual((await asRole(db, 'authenticated', actor, inbox)).rows, []);
+  }
+  assert.deepEqual((await asRole(db, 'anon', null, inbox)).rows, []);
   assert.equal((await db.query('SELECT count(*)::int AS count FROM public.site_workflow_notification_outbox WHERE po_id = $1', [order(id)])).rows[0].count, 0);
   return routed;
 }
@@ -342,8 +355,8 @@ test('a manager-raised request routes at pending insert and only the alternate c
   await assert.rejects(decide(db, id, intermediate, true), /Staged approval is unavailable/);
 });
 
-test('both draft submission overloads route a manager request once when it enters pending', async t => {
-  const db = await fixture(t);
+testAcrossNotificationSchemas('both draft submission overloads route a manager request once when it enters pending', async (t, fixtureOptions) => {
+  const db = await fixture(t, fixtureOptions);
   for (const [id, sql, params, expectedAudit] of [
     [203, 'SELECT public.submit_draft_po($1::uuid)', [order(203)], []],
     [204, 'SELECT public.submit_draft_po($1, $2, $3)', [order(204), 'Fixture manager', '2025-01-10'], [{ action: 'SUBMITTED' }]],
@@ -366,8 +379,8 @@ test('both draft submission overloads route a manager request once when it enter
   }
 });
 
-test('the normal atomic creation RPC routes a manager request together with its purchase line', async t => {
-  const db = await fixture(t);
+testAcrossNotificationSchemas('the normal atomic creation RPC routes a manager request together with its purchase line', async (t, fixtureOptions) => {
+  const db = await fixture(t, fixtureOptions);
   const id = 210;
   const header = { requester_id: user(manager), site_id: site, supplier_id: supplier, total_amount: 50 };
   const lines = [{ id: order(211), item_id: item, sku: 'FIXTURE-SKU', item_name: 'Fixture item', quantity_ordered: 1, unit_price: 50, total_price: 50 }];
@@ -413,8 +426,8 @@ test('a disabled sweep still permits the configured independent manager but a mi
   assert.equal((await db.query('SELECT count(*)::int AS count FROM public.po_escalation_stage_notices')).rows[0].count, 1);
 });
 
-test('an immediate manager-request handoff keeps the original final SLA and cannot send the 48-hour stage twice', async t => {
-  const db = await fixture(t);
+testAcrossNotificationSchemas('an immediate manager-request handoff keeps the original final SLA and cannot send the 48-hour stage twice', async (t, fixtureOptions) => {
+  const db = await fixture(t, fixtureOptions);
   const id = 207;
   await asRole(db, 'authenticated', manager, () => addOrder(db, id, 72, { buyer: manager, useServerPendingClock: true }));
   await seedPendingClock(db, id, new Date(now.valueOf() - 72 * hour));
@@ -431,6 +444,16 @@ test('an immediate manager-request handoff keeps the original final SLA and cann
   assert.equal(after.assigned_approver_id, user(final));
   assert.deepEqual(after.approval_pending_since, before.approval_pending_since);
   assert.deepEqual(after.approval_escalation_enabled_at, before.approval_escalation_enabled_at);
+  const actionUrl = '/requests/' + order(id);
+  const finalFeed = () => db.query(`
+    SELECT user_id, po_stage_recipient_auth_id FROM public.user_notifications WHERE action_url = $1 AND user_id = $2
+  `, [actionUrl, user(final)]);
+  assert.deepEqual((await asRole(db, 'authenticated', final, finalFeed)).rows, [
+    { user_id: user(final), po_stage_recipient_auth_id: identity(final) },
+  ]);
+  assert.deepEqual((await asRole(db, 'authenticated', intermediate, finalFeed)).rows, []);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM public.user_notifications WHERE action_url = $1', [actionUrl])).rows[0].count, 2);
+
   const notices = await db.query(`
     SELECT stage, channel, delivery_status FROM public.po_escalation_stage_notices
     WHERE po_id = $1 ORDER BY stage, channel
@@ -727,12 +750,42 @@ test('invalid profile, self approval and a failed outbox write fail before a han
   assert.equal((await db.query('SELECT count(*)::integer AS count FROM public.user_notifications')).rows[0].count, 0);
 });
 
-test('an incompatible Auth-FK notification schema rolls back a staged handoff', async (t) => {
-  const db = await fixture(t, { authScopedNotifications: true });
+test('the historical migration-built Auth FK rolls back entry and timed claims before reconciliation', async t => {
+  const db = await fixture(t, { authScopedNotifications: true, reconcileNotifications: false });
+  const managerOrder = 213;
+  await assert.rejects(asRole(db, 'authenticated', manager, () =>
+    addOrder(db, managerOrder, 96, { buyer: manager, useServerPendingClock: true })),
+    error => error.code === '23503' && error.constraint === 'user_notifications_user_id_fkey');
+  assert.equal(await readPendingOrder(db, managerOrder), undefined);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM public.user_notifications')).rows[0].count, 0);
+
   await addOrder(db, 30, 49);
-  await assert.rejects(claim(db, 30), /user_notifications_user_id_auth_fk/);
+  await assert.rejects(claim(db, 30), /user_notifications_user_id_fkey/);
   const assignment = (await db.query('SELECT approval_escalation_stage FROM public.po_requests WHERE id = $1', [order(30)])).rows[0];
   assert.equal(assignment.approval_escalation_stage, null);
+});
+
+test('reconciliation preserves historical receipts and unrelated Auth foreign keys', async t => {
+  const db = await fixture(t, { authScopedNotifications: true, reconcileNotifications: false });
+  await db.exec(`
+    ALTER TABLE public.user_notifications RENAME CONSTRAINT user_notifications_user_id_fkey TO previous_recipient_fk;
+    ALTER TABLE public.user_notifications ADD CONSTRAINT unrelated_auth_fk
+      FOREIGN KEY (related_request_id) REFERENCES auth.users(id) ON DELETE CASCADE;
+  `);
+  await db.query(`
+    INSERT INTO public.user_notifications (user_id, related_request_id, title, message)
+    VALUES ($1, $1, 'Historical notification', 'Synthetic historical row')
+  `, [identity(intermediate)]);
+  const historical = (await db.query('SELECT * FROM public.user_notifications')).rows;
+  await db.exec(compatibleNotificationSchema);
+  await db.exec(compatibleNotificationSchema);
+  assert.deepEqual((await db.query('SELECT * FROM public.user_notifications')).rows, historical);
+  const constraints = await db.query(`
+    SELECT conname FROM pg_constraint
+    WHERE conrelid = 'public.user_notifications'::regclass AND confrelid = 'auth.users'::regclass
+    ORDER BY conname
+  `);
+  assert.deepEqual(constraints.rows, [{ conname: 'unrelated_auth_fk' }]);
 });
 
 test('profile-ID feed sees a staged notice only with the exact Auth identity, without narrowing legacy rows', async (t) => {
