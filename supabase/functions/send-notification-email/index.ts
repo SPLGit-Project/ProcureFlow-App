@@ -1,183 +1,97 @@
-import { createClient } from "jsr:@supabase/supabase-js@2"
-import { claimRequesterApprovalEmail, isRequesterPlaceholder } from "./requesterApproval.ts";
+import { createClient } from "jsr:@supabase/supabase-js@2";
+import { claimRequesterApprovalEmail } from "./requesterApproval.ts";
 
 const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-}
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+};
 
-const VERSION = "1.2.0";
-
-console.log(`send-notification-email function v${VERSION} initialized.`);
+const VERSION = "1.2.1";
+const SENDER = "Procurement@splservices.com.au";
+const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+  status,
+  headers: { ...corsHeaders, "Content-Type": "application/json" },
+});
 
 Deno.serve(async (req) => {
-  // CORS handling
-  if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders })
-  }
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders });
+  if (req.method === "GET") return json({ status: "online", function: "send-notification-email", version: VERSION });
+  if (req.method !== "POST") return json({ error: "METHOD_NOT_ALLOWED" }, 405);
 
-  // Diagnostic endpoint
-  if (req.method === 'GET') {
-    return new Response(JSON.stringify({ 
-      status: 'online', 
-      function: 'send-notification-email',
-      version: VERSION,
-      timestamp: new Date().toISOString(),
-      env: {
-        HAS_TENANT_ID: !!Deno.env.get('AZURE_TENANT_ID'),
-        HAS_CLIENT_ID: !!Deno.env.get('AZURE_CLIENT_ID'),
-        HAS_SENDER: !!Deno.env.get('SYSTEM_SENDER_EMAIL')
-      }
-    }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+  const authorization = req.headers.get("Authorization");
+  if (!authorization?.match(/^Bearer (\S+)$/i)) return json({ error: "AUTHENTICATION_REQUIRED" }, 401);
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "INVALID_REQUEST" }, 400);
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "INVALID_REQUEST" }, 400);
+  // General-purpose callers supply their own envelope. Hold them until a
+  // specific server-authorized event can derive recipients, sender and content.
+  if (!("requester_approval_po_id" in body)) return json({ error: "LEGACY_MAIL_HELD" }, 403);
 
   let settleApproval: ((accepted: boolean) => Promise<void>) | undefined;
   try {
-    const authHeader = req.headers.get('Authorization');
-    const apikey = req.headers.get('apikey');
+    const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const claim = await claimRequesterApprovalEmail(db, authorization, body.requester_approval_po_id);
+    if (claim.outcome === "denied") return json({ error: claim.reason }, claim.status);
+    if (claim.outcome === "held") return json({ success: false, status: "HELD", reason: claim.reason });
+    if (claim.outcome === "duplicate") return json({ success: true, status: "DUPLICATE" });
 
-    if (!authHeader && !apikey) {
-      return new Response(JSON.stringify({ error: 'Missing Authorization or apikey header' }), { 
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        status: 401 
-      });
-    }
-
-    interface EmailRequest {
-      to?: string | string[];
-      requester_approval_po_id?: string;
-      subject?: string;
-      html?: string;
-      from_email?: string;
-      reply_to?: string;
-    }
-
-    const body: EmailRequest = await req.json();
-    const { to, from_email } = body;
-    let { subject, html } = body;
-
-    let recipientList: string[];
-    const isRequesterApproval = body.requester_approval_po_id !== undefined;
-    const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
-      status, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
-
-    if (isRequesterApproval) {
-      const db = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
-      const claim = await claimRequesterApprovalEmail(db, authHeader, body.requester_approval_po_id);
-      if (claim.outcome === 'denied') return json({ error: claim.reason }, claim.status);
-      if (claim.outcome === 'held') return json({ success: false, status: 'HELD', reason: claim.reason });
-      if (claim.outcome === 'duplicate') return json({ success: true, status: 'DUPLICATE' });
-
-      recipientList = [claim.address];
-      subject = claim.subject;
-      html = claim.html;
-      settleApproval = async (accepted) => {
-        try {
-          const { error } = await db.from('site_workflow_notification_outbox').update({
-            status: accepted ? 'DELIVERED' : 'FAILED',
-            delivered_at: accepted ? new Date().toISOString() : null,
-            last_error: accepted ? null : 'GRAPH_SUBMISSION_UNCONFIRMED',
-          }).eq('id', claim.id);
-          if (error) console.error('[send-notification-email] Could not record approval email outcome', claim.id);
-        } catch {
-          console.error('[send-notification-email] Could not record approval email outcome', claim.id);
-        }
-      };
-    } else {
-      if (!to) throw new Error("Target recipient email ('to') is required.");
-      if (!subject) throw new Error("Email 'subject' is required.");
-      if (!html) throw new Error("Email 'html' content is required.");
-      recipientList = Array.isArray(to) ? to : [to];
-      if (recipientList.some(isRequesterPlaceholder)) return json({ error: 'REQUESTER_EMAIL_INVALID' }, 422);
-    }
-
-    // Microsoft Graph Integration & Sender Resolution
-    const tenantId = Deno.env.get('AZURE_TENANT_ID');
-    const clientId = Deno.env.get('AZURE_CLIENT_ID');
-    const clientSecret = Deno.env.get('AZURE_CLIENT_SECRET');
-    const envSender = Deno.env.get('SYSTEM_SENDER_EMAIL');
-
-    const senderToUse = isRequesterApproval ? 'Procurement@splservices.com.au' : from_email || envSender || 'Procurement@splservices.com.au';
-
-    if (!tenantId || !clientId || !clientSecret) {
-      throw new Error("Email service misconfigured: Missing Azure tenant secrets (AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET).");
-    }
-
-    console.log(`[send-notification-email] Authenticating with Microsoft Graph for sender: ${senderToUse}...`);
-    const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
-    const tokenResp = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: clientId,
-        client_secret: clientSecret,
-        scope: 'https://graph.microsoft.com/.default'
-      })
-    });
-
-    if (!tokenResp.ok) {
-      const errText = await tokenResp.text();
-      console.error("[send-notification-email] Azure OAuth Token Error:", errText);
-      throw new Error(`Azure Token Acquisition Failed: ${tokenResp.status} ${tokenResp.statusText} - ${errText}`);
-    }
-
-    const { access_token } = await tokenResp.json();
-
-    // Construct Microsoft Graph Mail Message
-    const emailRequest = {
-      message: {
-        subject,
-        body: {
-          contentType: 'HTML',
-          content: html,
-        },
-        toRecipients: recipientList.map(addr => ({ emailAddress: { address: addr.trim() } })),
-      },
-      saveToSentItems: 'false',
+    settleApproval = async (accepted) => {
+      try {
+        const { error } = await db.from("site_workflow_notification_outbox").update({
+          status: accepted ? "DELIVERED" : "FAILED",
+          delivered_at: accepted ? new Date().toISOString() : null,
+          last_error: accepted ? null : "GRAPH_SUBMISSION_UNCONFIRMED",
+        }).eq("id", claim.id);
+        if (error) console.error("[send-notification-email] Could not record approval email outcome", claim.id);
+      } catch {
+        console.error("[send-notification-email] Could not record approval email outcome", claim.id);
+      }
     };
 
-    console.log(`[send-notification-email] Dispatching email to ${recipientList.length} recipient(s) via ${senderToUse}...`);
-    const sendUrl = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(senderToUse)}/sendMail`;
-    const emailResp = await fetch(sendUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${access_token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(emailRequest),
+    const tenantId = Deno.env.get("AZURE_TENANT_ID");
+    const clientId = Deno.env.get("AZURE_CLIENT_ID");
+    const clientSecret = Deno.env.get("AZURE_CLIENT_SECRET");
+    if (!tenantId || !clientId || !clientSecret) throw new Error("GRAPH_CONFIGURATION_UNAVAILABLE");
+
+    const tokenResp = await fetch(`https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: clientId,
+        client_secret: clientSecret,
+        scope: "https://graph.microsoft.com/.default",
+      }),
     });
+    if (!tokenResp.ok) throw new Error("GRAPH_AUTHENTICATION_FAILED");
 
-    if (!emailResp.ok) {
-      const graphError = await emailResp.text();
-      console.error("[send-notification-email] Microsoft Graph sendMail Error:", graphError);
-      throw new Error(`Microsoft Graph API Error: ${emailResp.status} ${emailResp.statusText} - ${graphError}`);
-    }
-
-    console.log(`[send-notification-email] Graph accepted email for ${recipientList.length} recipient(s).`);
-    if (settleApproval) {
-      await settleApproval(true);
-      return json({ success: true, status: 'ACCEPTED' });
-    }
-
-    return new Response(JSON.stringify({ 
-      success: true, 
-      recipients: recipientList,
-      sender: senderToUse,
-      timestamp: new Date().toISOString()
-    }), { 
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      status: 200 
+    const { access_token } = await tokenResp.json();
+    if (typeof access_token !== "string" || !access_token) throw new Error("GRAPH_AUTHENTICATION_FAILED");
+    const emailResp = await fetch(`https://graph.microsoft.com/v1.0/users/${encodeURIComponent(SENDER)}/sendMail`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: {
+          subject: claim.subject,
+          body: { contentType: "HTML", content: claim.html },
+          toRecipients: [{ emailAddress: { address: claim.address } }],
+        },
+        saveToSentItems: false,
+      }),
     });
+    if (!emailResp.ok) throw new Error("GRAPH_SUBMISSION_UNCONFIRMED");
 
-  } catch (error: any) {
+    await settleApproval(true);
+    return json({ success: true, status: "ACCEPTED" });
+  } catch {
     if (settleApproval) await settleApproval(false);
-    console.error("[send-notification-email] Error:", error.message);
-    return new Response(JSON.stringify({ error: error.message }), { 
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      status: 400 
-    });
+    console.error("[send-notification-email] Approval email could not be confirmed.");
+    return json({ error: "APPROVAL_EMAIL_UNAVAILABLE" }, 502);
   }
 });
