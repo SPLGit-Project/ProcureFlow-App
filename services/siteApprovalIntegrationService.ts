@@ -320,11 +320,14 @@ export class DurableNotificationOutboxAdapter {
     htmlPayload?: string;
     teamsCardPayload?: Record<string, unknown>;
   }): Promise<{ queued: boolean; record: DurableOutboxRecord; duplicate: boolean }> {
-    const idempotencyKey = siteApprovalWorkflowService.generateIdempotencyKey(
-      params.poId,
-      params.eventType + '_' + params.channel,
-      params.recipientId
-    );
+    const isRequesterApprovalEmail = params.eventType === 'PO_APPROVED_PROCEED_TO_CONCUR' && params.channel === 'EMAIL';
+    const idempotencyKey = isRequesterApprovalEmail
+      ? `requester_approval_email_v1:${params.poId}`
+      : siteApprovalWorkflowService.generateIdempotencyKey(
+        params.poId,
+        params.eventType + '_' + params.channel,
+        params.recipientId
+      );
 
     // Check existing in outbox queue
     const existing = this.outboxQueue.find(r => r.idempotency_key === idempotencyKey);
@@ -339,17 +342,23 @@ export class DurableNotificationOutboxAdapter {
     if (this.dispatchMode === 'LIVE') {
       const sb = await getSupabaseClient();
       if (sb) {
-        if (params.channel === 'EMAIL' && params.recipientEmail) {
+        if (params.channel === 'EMAIL' && (params.recipientEmail || isRequesterApprovalEmail)) {
           try {
-            const { error: edgeErr } = await sb.functions.invoke('send-notification-email', {
-              body: {
+            const { data: edgeData, error: edgeErr } = await sb.functions.invoke('send-notification-email', {
+              body: isRequesterApprovalEmail ? { requester_approval_po_id: params.poId } : {
                 to: params.recipientEmail,
                 from_email: 'Procurement@splservices.com.au',
                 subject: params.title,
                 html: params.htmlPayload || `<p>${params.body}</p>`,
               },
             });
-            if (!edgeErr) {
+            if (isRequesterApprovalEmail && edgeData?.status === 'HELD') {
+              initialStatus = 'FAILED';
+              lastError = edgeData.reason || 'Requester approval email held';
+            } else if (isRequesterApprovalEmail && edgeData?.status === 'DUPLICATE') {
+              initialStatus = 'PREVIEW_DURABLE';
+              lastError = 'Requester approval email already recorded by the server';
+            } else if (!edgeErr) {
               initialStatus = 'DELIVERED';
               deliveredAt = new Date().toISOString();
             } else {
@@ -454,7 +463,7 @@ export class DurableNotificationOutboxAdapter {
 
     // Optionally write to public.site_workflow_notification_outbox if table is available
     const sb = await getSupabaseClient();
-    if (sb) {
+    if (sb && !isRequesterApprovalEmail) {
       try {
         await sb.from('site_workflow_notification_outbox').insert({
           idempotency_key: record.idempotency_key,
@@ -934,7 +943,11 @@ export class SiteApprovalIntegrationService {
   /**
    * Called when an approval decision is executed (e.g. from AppContext.updatePOStatus or PODetail)
    */
-  async onPOApproved(po: PORequest, approver: { id?: string; name?: string; role?: string }): Promise<void> {
+  async onPOApproved(
+    po: PORequest,
+    approver: { id?: string; name?: string; role?: string },
+    notifyRequesterByEmail = true,
+  ): Promise<void> {
     if (!po) return;
 
     const siteId = po.siteId || '44444444-4444-4444-8444-444444444444';
@@ -973,22 +986,20 @@ export class SiteApprovalIntegrationService {
       body: `Approved by ${approver.name || 'Site Manager'}. 48-Hour Supplier Stock Reservation Hold Active. Please create Concur PR and record the PR number.`,
     });
 
-    await this.outbox.enqueue({
-      eventType: 'PO_APPROVED_PROCEED_TO_CONCUR',
-      poId: po.id,
-      displayId: po.displayId || po.id,
-      siteId,
-      recipientId: requesterId,
-      recipientName: requesterName,
-      recipientEmail: requesterEmail,
-      channel: 'EMAIL',
-      title: `PO Approved: ${po.displayId || po.id} — Proceed to Concur PR`,
-      body: `Requisition ${po.displayId || po.id} has been approved.`,
-      htmlPayload: buildSafeEmailHtml({
-        title: `Requisition Approved: ${po.displayId || po.id}`,
-        bodyHtml: `<p>Your purchase requisition for <strong>${siteDisplayName}</strong> has been approved by <strong>${approver.name || 'Site Manager'}</strong>.</p><p style="color: #0284c7; font-weight: bold;">48-Hour Supplier Stock Reservation Hold is now active.</p><p>Please raise the Concur Purchase Request and log the PR number in ProcureFlow.</p>`,
-      }),
-    });
+    if (notifyRequesterByEmail) {
+      await this.outbox.enqueue({
+        eventType: 'PO_APPROVED_PROCEED_TO_CONCUR',
+        poId: po.id,
+        displayId: po.displayId || po.id,
+        siteId,
+        recipientId: requesterId,
+        recipientName: requesterName,
+        recipientEmail: '',
+        channel: 'EMAIL',
+        title: `PO Approved: ${po.displayId || po.id} — Proceed to Concur PR`,
+        body: `Requisition ${po.displayId || po.id} has been approved.`,
+      });
+    }
 
     const approvedCard = buildSafeTeamsCard({
       title: `Request Approved: ${po.displayId || po.id}`,

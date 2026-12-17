@@ -2741,7 +2741,11 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
             const po = pos.find(p => p.id === poId);
             if (po) sendNotification('PO_APPROVED', { poId: po.displayId || po.id, approver: event.approverName });
             logAction('PO_APPROVED', { id: poId, status, reservationExpiresAt: expiryIso });
-            if (po) siteApprovalIntegrationService.onPOApproved({ ...po, status }, { id: currentUser?.id, name: event.approverName, role: currentUser?.role }).catch(console.warn);
+            if (po) siteApprovalIntegrationService.onPOApproved(
+                { ...po, status },
+                { id: currentUser?.id, name: event.approverName, role: currentUser?.role },
+                isApprovedStatus
+            ).catch(console.warn);
         } else if (status === 'REJECTED') {
             const po = pos.find(p => p.id === poId);
             if (po) sendNotification('PO_REJECTED', { poId: po.displayId || po.id, rejector: event.approverName });
