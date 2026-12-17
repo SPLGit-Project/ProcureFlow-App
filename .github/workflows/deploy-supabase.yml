@@ -40,19 +40,43 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Identify the staged escalation migration release
+      - name: Identify the scoped Supabase release
         id: scope
         if: github.event_name == 'push'
         env:
           BEFORE_SHA: ${{ github.event.before }}
         run: |
+          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BEFORE_SHA"
+          fi
+
+          changed_paths="$(git diff --name-only "$BEFORE_SHA" HEAD -- supabase/ scripts/verify_supabase_migrations.mjs tests/deployment/ .github/workflows/deploy-supabase.yml)"
+          email_change=false
+          email_only=true
+          while IFS= read -r path; do
+            case "$path" in
+              supabase/functions/send-notification-email/index.ts|supabase/functions/send-notification-email/requesterApproval.ts) email_change=true ;;
+              supabase/functions/send-notification-email/*) email_change=true; email_only=false ;;
+              .github/workflows/deploy-supabase.yml) ;;
+              *) email_only=false ;;
+            esac
+          done <<< "$changed_paths"
+
+          if [[ "$email_change" == true ]]; then
+            if [[ "$email_only" != true ]]; then
+              echo "::error::Release notification email changes separately from other Supabase changes."
+              exit 1
+            fi
+            echo 'requester_email_only=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           # Keep the normal linked migration steps for the staged escalation release.
           # An escalation-only change does not need an Azure DB proxy refresh.
           if [[ "$BEFORE_SHA" != "$(git rev-parse HEAD^ 2>/dev/null)" ]]; then
             exit 0
           fi
 
-          changed_paths="$(git diff --name-only "$BEFORE_SHA" HEAD -- supabase/ scripts/verify_supabase_migrations.mjs tests/deployment/ .github/workflows/deploy-supabase.yml)"
           staged_migration=false
           while IFS= read -r path; do
             case "$path" in
@@ -81,20 +105,22 @@ jobs:
           version: 2.120.0
 
       - name: Link Supabase project
+        if: steps.scope.outputs.requester_email_only != 'true'
         run: |
           test -n "$SUPABASE_ACCESS_TOKEN" || { echo "SUPABASE_ACCESS_TOKEN is missing"; exit 1; }
           supabase link --project-ref "$SUPABASE_PROJECT_REF"
 
       # Never repair remote history or replay archived SQL during deployment.
       - name: Preview pending migrations
+        if: steps.scope.outputs.requester_email_only != 'true'
         run: supabase db push --linked --dry-run --skip-vault
 
       - name: Apply pending migrations
-        if: inputs.plan_only != true
+        if: inputs.plan_only != true && steps.scope.outputs.requester_email_only != 'true'
         run: supabase db push --linked --skip-vault --yes
 
       - name: Set Azure AD service principal secrets on edge function
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true'
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true'
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -108,7 +134,7 @@ jobs:
             --project-ref "$SUPABASE_PROJECT_REF"
 
       - name: Deploy azure-db-proxy edge function
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true'
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true'
         run: |
           supabase functions deploy azure-db-proxy \
             --project-ref "$SUPABASE_PROJECT_REF" \
@@ -116,8 +142,17 @@ jobs:
             --import-map supabase/functions/import_map.json
 
       - name: Verify edge function authentication
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true'
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true'
         run: |
           status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             "https://${SUPABASE_PROJECT_REF}.supabase.co/functions/v1/azure-db-proxy")
           test "$status" = "401" || { echo "Expected anonymous request to return 401; got $status"; exit 1; }
+
+      - name: Deploy the notification email edge function
+        if: steps.scope.outputs.requester_email_only == 'true'
+        run: |
+          node --test tests/requester-approval-mail-edge.test.mjs
+          supabase functions deploy send-notification-email \
+            --project-ref "$SUPABASE_PROJECT_REF" \
+            --use-api \
+            --no-verify-jwt
