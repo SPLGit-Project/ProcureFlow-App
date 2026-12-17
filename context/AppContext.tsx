@@ -2533,6 +2533,12 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
         }
     };
 
+  const notifySubmittedPO = async (po: PORequest, submitter: User) => {
+    if (await siteApprovalIntegrationService.onRequisitionCreated(po, submitter)) {
+      await sendNotification('PO_CREATED', { poId: po.displayId || po.id, requesterId: po.requesterId, amount: po.totalAmount });
+    }
+  };
+
   const createPO = async (po: PORequest) => {
     if (!currentUser) {
         alert("You must be logged in to create a request.");
@@ -2540,11 +2546,9 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
     }
     try {
         const displayId = await db.createPO({ ...po, requesterId: currentUser.id });
-        // NOTIFICATION TRIGGER
-        sendNotification('PO_CREATED', { poId: displayId, requesterId: po.requesterId, amount: po.totalAmount });
+        const createdPo = { ...po, displayId, requesterId: currentUser.id };
         logAction('PO_CREATED', { id: displayId, amount: po.totalAmount }, { requester: po.requesterName });
-        siteApprovalIntegrationService.onRequisitionCreated({ ...po, displayId }, currentUser).catch(console.warn);
-        const createdPo = { ...po, displayId };
+        notifySubmittedPO(createdPo, currentUser).catch(console.warn);
         setPos(prev => [createdPo, ...prev]);
         setStockPos(prev => [createdPo, ...prev]);
         return true;
@@ -2588,9 +2592,8 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
     try {
         // Status update + approval record inserted atomically inside the RPC
         await db.submitDraftPO(poId, currentUser.name);
-        sendNotification('PO_CREATED', { poId: po.displayId || po.id, requesterId: po.requesterId, amount: po.totalAmount });
         logAction('PO_DRAFT_SUBMITTED', { id: poId, amount: po.totalAmount });
-        siteApprovalIntegrationService.onRequisitionCreated(po, currentUser).catch(console.warn);
+        notifySubmittedPO({ ...po, status: 'PENDING_APPROVAL' }, currentUser).catch(console.warn);
         await reloadData(true, true);
     } catch (e) {
         reloadData();
