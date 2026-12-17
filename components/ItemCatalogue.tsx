@@ -1,7 +1,8 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { useApp } from '../context/AppContext.tsx';
 import { supabase } from '../lib/supabaseClient.ts';
+import { db } from '../services/db.ts';
 import {
   BookOpen, Search, RefreshCw, Package,
   Cpu, CheckCircle2, XCircle, SlidersHorizontal, X,
@@ -10,12 +11,13 @@ import {
 } from 'lucide-react';
 import PageHeader from './PageHeader';
 import { generateItemCode } from '../utils/itemNameGenerator';
+import { buildCatalogueWorkbook } from '../utils/itemCatalogueExport.ts';
 import { groupCatalogueItems, type CatalogueSupplierLink } from '../utils/itemCatalogueSupplierGroups.ts';
 import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
-import { useToast } from './ToastNotification';
+import { ToastContainer, useToast } from './ToastNotification';
 import { Item, ItemPriceOption } from '../types.ts';
 
 // ── Raw DB row type (snake_case from Supabase) ────────────────────────────────
@@ -401,7 +403,7 @@ export default function ItemCatalogue() {
     authSessionId,
     isLoadingData,
   } = useApp();
-  const { success, error: showError } = useToast();
+  const { toasts, dismissToast, success, error: showError } = useToast();
 
   // ── Data (direct Supabase query — unfiltered, full table access) ─────────
   const [items, setItems] = useState<ItemRow[]>([]);
@@ -411,6 +413,8 @@ export default function ItemCatalogue() {
   const [groupBySupplier, setGroupBySupplier] = useState(false);
   const [supplierLinks, setSupplierLinks] = useState<SupplierLinks>({ status: 'loading' });
   const [supplierLinksRetry, setSupplierLinksRetry] = useState(0);
+  const [isExporting, setIsExporting] = useState(false);
+  const exportRequest = useRef<AbortController | null>(null);
 
   // ── Filters & tabs ────────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState<TabType>('all');
@@ -435,6 +439,14 @@ export default function ItemCatalogue() {
 
   useEffect(() => {
     setSupplierDisclosure(previous => previous?.session === disclosureSession ? previous : null);
+  }, [disclosureSession]);
+
+  useEffect(() => {
+    setIsExporting(false);
+    return () => {
+      exportRequest.current?.abort();
+      exportRequest.current = null;
+    };
   }, [disclosureSession]);
 
   const updateSearch = (next: string) => {
@@ -668,24 +680,43 @@ export default function ItemCatalogue() {
 
   // ── Export ────────────────────────────────────────────────────────────────
 
-  const handleExport = () => {
-    const data = filtered.map(item => {
-      const row: Record<string, unknown> = {};
-      EXPORT_COLUMNS.forEach(col => {
-        let val: unknown = item[col.key];
-        if (col.key === 'rfid_flag' || col.key === 'cog_flag') val = val ? 'Yes' : 'No';
-        if (col.key === 'active_flag') val = val !== false ? 'Active' : 'Archived';
-        row[col.label] = val ?? '';
+  const handleExport = async () => {
+    if (exportRequest.current || isLoading || isLoadingData) return;
+    const controller = new AbortController();
+    exportRequest.current = controller;
+    setIsExporting(true);
+
+    try {
+      const links = filtered.length ? await loadConfirmedSupplierLinks(controller.signal) : [];
+      if (controller.signal.aborted) return;
+      // The app's initial catalogue load can fall back to an empty supplier directory.
+      const supplierDirectory = filtered.length && !suppliers.length ? await db.getSuppliers() : suppliers;
+      if (controller.signal.aborted) return;
+
+      const data = filtered.map(item => {
+        const fields: Record<string, unknown> = {};
+        EXPORT_COLUMNS.forEach(col => {
+          let val: unknown = item[col.key];
+          if (col.key === 'rfid_flag' || col.key === 'cog_flag') val = val ? 'Yes' : 'No';
+          if (col.key === 'active_flag') val = val !== false ? 'Active' : 'Archived';
+          fields[col.label] = val ?? '';
+        });
+        fields['Proposed MD Code'] = getProposedMdCode(item);
+        fields['Source'] = workflowItemIds.has(item.id) ? 'Workflow' : 'Legacy';
+        return { id: item.id, supplier_id: item.supplier_id, fields };
       });
-      row['Proposed MD Code'] = getProposedMdCode(item);
-      row['Source'] = workflowItemIds.has(item.id) ? 'Workflow' : 'Legacy';
-      return row;
-    });
-    const ws = XLSX.utils.json_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Item Catalogue');
-    XLSX.writeFile(wb, `Item_Catalogue_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
-    success('Catalogue exported successfully');
+      const columns = [...EXPORT_COLUMNS.map(col => col.label), 'Proposed MD Code', 'Source'];
+      const workbook = buildCatalogueWorkbook(data, columns, links, getCanonicalSupplierMap(supplierDirectory));
+      XLSX.writeFile(workbook, `Item_Catalogue_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
+      success('Catalogue exported successfully');
+    } catch {
+      if (!controller.signal.aborted) showError('Could not export the catalogue with supplier details. Try again.');
+    } finally {
+      if (exportRequest.current === controller) {
+        exportRequest.current = null;
+        setIsExporting(false);
+      }
+    }
   };
 
   // ── Edit ──────────────────────────────────────────────────────────────────
@@ -834,9 +865,11 @@ export default function ItemCatalogue() {
 
           <button
             onClick={handleExport}
-            className="flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest text-gray-500 bg-white dark:bg-nocturne border border-gray-100 dark:border-gray-800 rounded-xl hover:bg-gray-50 dark:hover:bg-white/5 transition-all shadow-sm"
+            disabled={isExporting || isLoading || isLoadingData}
+            aria-busy={isExporting}
+            className="flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest text-gray-500 bg-white dark:bg-nocturne border border-gray-100 dark:border-gray-800 rounded-xl hover:bg-gray-50 dark:hover:bg-white/5 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <Download size={14} /> Export
+            <Download size={14} /> {isExporting ? 'Exporting…' : 'Export'}
           </button>
           <button
             onClick={() => loadData(true)}
@@ -1701,6 +1734,7 @@ export default function ItemCatalogue() {
           </div>
         </div>
       )}
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
