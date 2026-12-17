@@ -6,7 +6,7 @@ import { buildCatalogueWorkbook } from '../utils/itemCatalogueExport.ts';
 const alpha = { id: 'alpha', name: 'Alpha Supplies' };
 const beta = { id: 'beta', name: 'Beta Textiles' };
 const suppliers = new Map([['alpha', alpha], ['alpha-alias', alpha], ['beta', beta]]);
-const columns = ['SKU', 'Status', 'Unit Price'];
+const columns = ['SKU', 'Name', 'Status', 'Unit Price'];
 
 function readExport(items, links) {
   const workbook = buildCatalogueWorkbook(items, columns, links, suppliers);
@@ -15,14 +15,16 @@ function readExport(items, links) {
 
 test('exports catalogue fields and one row per canonical item and supplier on a single sheet', () => {
   const items = [
-    { id: 'sheet', supplier_id: 'alpha', fields: { SKU: 'SHEET1', Status: 'Active', 'Unit Price': 9.8 } },
-    { id: 'towel', supplier_id: null, fields: { SKU: 'TOWEL1', Status: 'Archived', 'Unit Price': 0 } },
-    { id: 'mat', supplier_id: 'missing', fields: { SKU: 'MAT1', Status: 'Active', 'Unit Price': 2 } },
+    { id: 'sheet', supplier_id: 'alpha', fields: { SKU: 'SHEET1', Name: 'Sheet', Status: 'Active', 'Unit Price': 9.8 } },
+    { id: 'towel', supplier_id: null, fields: { SKU: 'TOWEL1', Name: 'Towel', Status: 'Archived', 'Unit Price': 0 } },
+    { id: 'mat', supplier_id: 'missing', fields: { SKU: 'MAT1', Name: 'Mat', Status: 'Active', 'Unit Price': 2 } },
   ];
   const links = ['alpha-alias', 'beta', 'beta'].map(supplier_id => ({ product_id: 'sheet', supplier_id }));
   links.push({ product_id: 'filtered-out', supplier_id: 'alpha' });
   const workbook = readExport([...items, items[0]], links);
   assert.deepEqual(workbook.SheetNames, ['Item Catalogue']);
+  assert.equal(workbook.Sheets['Item Catalogue'].C1.v, 'Supplier');
+  assert.equal(workbook.Sheets['Item Catalogue'].C2.v, 'Alpha Supplies');
 
   assert.deepEqual(
     XLSX.utils.sheet_to_json(workbook.Sheets['Item Catalogue']),
@@ -38,5 +40,7 @@ test('exports catalogue fields and one row per canonical item and supplier on a 
 test('retains the supplier and item ID headers when filters exclude all items', () => {
   const workbook = readExport([], []);
   assert.deepEqual(workbook.SheetNames, ['Item Catalogue']);
-  assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['Item Catalogue'], { header: 1 }), [[...columns, 'Supplier', 'Item ID']]);
+  assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['Item Catalogue'], { header: 1 }), [
+    ['SKU', 'Name', 'Supplier', 'Status', 'Unit Price', 'Item ID'],
+  ]);
 });
