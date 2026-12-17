@@ -13,7 +13,7 @@ function readExport(items, links) {
   return XLSX.read(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }), { type: 'buffer' });
 }
 
-test('exports unique catalogue items and individually pivotable canonical supplier rows', () => {
+test('exports catalogue fields and one row per canonical item and supplier on a single sheet', () => {
   const items = [
     { id: 'sheet', supplier_id: 'alpha', fields: { SKU: 'SHEET1', Status: 'Active', 'Unit Price': 9.8 } },
     { id: 'towel', supplier_id: null, fields: { SKU: 'TOWEL1', Status: 'Archived', 'Unit Price': 0 } },
@@ -22,18 +22,10 @@ test('exports unique catalogue items and individually pivotable canonical suppli
   const links = ['alpha-alias', 'beta', 'beta'].map(supplier_id => ({ product_id: 'sheet', supplier_id }));
   links.push({ product_id: 'filtered-out', supplier_id: 'alpha' });
   const workbook = readExport([...items, items[0]], links);
-  assert.deepEqual(workbook.SheetNames, ['Item Catalogue', 'By Supplier']);
+  assert.deepEqual(workbook.SheetNames, ['Item Catalogue']);
 
   assert.deepEqual(
     XLSX.utils.sheet_to_json(workbook.Sheets['Item Catalogue']),
-    [
-      { ...items[0].fields, Supplier: 'Alpha Supplies; Beta Textiles' },
-      { ...items[1].fields, Supplier: 'No supplier assigned' },
-      { ...items[2].fields, Supplier: 'Supplier details unavailable' },
-    ],
-  );
-  assert.deepEqual(
-    XLSX.utils.sheet_to_json(workbook.Sheets['By Supplier']),
     [
       { ...items[0].fields, Supplier: 'Alpha Supplies', 'Item ID': 'sheet' },
       { ...items[0].fields, Supplier: 'Beta Textiles', 'Item ID': 'sheet' },
@@ -43,8 +35,8 @@ test('exports unique catalogue items and individually pivotable canonical suppli
   );
 });
 
-test('retains the supplier header on both sheets when filters exclude all items', () => {
+test('retains the supplier and item ID headers when filters exclude all items', () => {
   const workbook = readExport([], []);
-  assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['Item Catalogue'], { header: 1 }), [[...columns, 'Supplier']]);
-  assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['By Supplier'], { header: 1 }), [[...columns, 'Supplier', 'Item ID']]);
+  assert.deepEqual(workbook.SheetNames, ['Item Catalogue']);
+  assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['Item Catalogue'], { header: 1 }), [[...columns, 'Supplier', 'Item ID']]);
 });
