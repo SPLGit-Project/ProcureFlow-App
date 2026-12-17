@@ -80,7 +80,9 @@ jobs:
           staged_migration=false
           while IFS= read -r path; do
             case "$path" in
-              supabase/migrations/20261214002551_po_approval_escalation_stages.sql|supabase/migrations/20261217022842_route_manager_raised_purchase_requests.sql) staged_migration=true ;;
+              supabase/migrations/20261214002551_po_approval_escalation_stages.sql|\
+              supabase/migrations/20261217022842_route_manager_raised_purchase_requests.sql|\
+              supabase/migrations/20261217032859_reconcile_staged_notification_recipient_schema.sql) staged_migration=true ;;
               supabase/functions/escalate-overdue-pos/index.ts|.github/workflows/deploy-supabase.yml) ;;
               *) exit 0 ;;
             esac
