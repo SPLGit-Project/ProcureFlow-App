@@ -20,6 +20,7 @@ const requestedEmail = { requester_approval_po_id: approval.id };
 async function runEdgeFixture(options = {}) {
   const outbox = new Map();
   const graphRequests = [];
+  const tokenRequests = [];
   const now = new Date();
   const approvedAt = new Date(now.getTime() - (options.stale ? 60 * 60_000 : 1000)).toISOString();
   const originalPO = {
@@ -118,9 +119,11 @@ async function runEdgeFixture(options = {}) {
   globalThis.Deno = { serve: handler => { handle = handler; }, env: { get: () => 'fixture-config' } };
   globalThis.fetch = async (url, init) => {
     if (String(url).startsWith('https://login.microsoftonline.com/')) {
+      tokenRequests.push(String(url));
       return Response.json({ access_token: 'fixture-token' });
     }
     assert.match(String(url), /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\/.+\/sendMail$/i);
+    assert.equal(decodeURIComponent(new URL(url).pathname.split('/')[3]), 'Procurement@splservices.com.au');
     graphRequests.push(JSON.parse(init.body));
     return new Response(null, { status: options.graphFailure ? 503 : 202 });
   };
@@ -137,14 +140,15 @@ async function runEdgeFixture(options = {}) {
   });
   try {
     await import(`../supabase/functions/send-notification-email/index.ts?fixture=${crypto.randomUUID()}`);
-    const invoke = (body = requestedEmail, token = 'fixture-session') => handle(new Request('https://fixture.invalid', {
+    const invoke = (body = requestedEmail, token = 'fixture-session', init = {}) => handle(new Request('https://fixture.invalid', {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
+      ...init,
     }));
     const exercise = options.exercise ?? (call => Promise.all([call()]));
     const responses = await exercise(invoke);
-    return { responses, graphRequests, records: [...outbox.values()], po: originalPO };
+    return { responses, graphRequests, tokenRequests, records: [...outbox.values()], po: originalPO };
   } finally {
     hooks.deregister();
     globalThis.fetch = fetchBefore;
@@ -157,7 +161,7 @@ test('the live edge handler submits the confirmed PO requester once across simul
   const { responses, graphRequests, records, po } = await runEdgeFixture({
     exercise: async invoke => {
       const first = await Promise.all([
-        invoke({ ...requestedEmail, to: 'different.fixture@example.test', subject: 'Untrusted subject', html: '<p>Untrusted body</p>' }),
+        invoke({ ...requestedEmail, to: 'different.fixture@example.test', subject: 'Untrusted subject', html: '<p>Untrusted body</p>', from_email: 'another.sender@example.test' }),
         invoke(),
       ]);
       return [...first, await invoke()];
@@ -199,9 +203,8 @@ test('unverified recipients leave a single observable hold without reaching Grap
   }
 });
 
-test('old placeholders, unauthorized or historical approvals, and legacy attempts cannot send', async () => {
+test('unauthorized or historical approvals and previously attempted POs cannot send', async () => {
   for (const [options, expectedStatus] of [
-    [{ exercise: invoke => Promise.all([invoke({ to: ['requester@splservices.com.au'], subject: 'Fixture', html: '<p>Fixture</p>' })]) }, 422],
     [{ exercise: invoke => Promise.all([invoke(requestedEmail, 'invalid-session')]) }, 401],
     [{ stale: true }, 403],
     [{ unrelatedDecision: true }, 403],
@@ -219,9 +222,29 @@ test('an uncertain Graph submission is recorded and never blindly retried', asyn
     graphFailure: true,
     exercise: async invoke => [await invoke(), await invoke()],
   });
-  assert.equal(responses[0].status, 400);
+  assert.equal(responses[0].status, 502);
   assert.equal((await responses[1].json()).status, 'DUPLICATE');
   assert.equal(graphRequests.length, 1);
   assert.equal(records[0].status, 'FAILED');
   assert.equal(records[0].last_error, 'GRAPH_SUBMISSION_UNCONFIRMED');
+});
+
+test('legacy messages are held before transport regardless of caller and unverified PO callers cannot send', async () => {
+  const generic = { to: 'fixture@example.test', subject: 'Fixture notice', html: '<p>Fixture</p>' };
+  const { responses, graphRequests, tokenRequests, records } = await runEdgeFixture({
+    exercise: invoke => Promise.all([
+      invoke(generic, 'fixture-session', { headers: {} }),
+      invoke(generic, 'fixture-session', { headers: { apikey: 'fixture-public-key' } }),
+      invoke(generic, 'not-a-verified-session'),
+      invoke(generic),
+      invoke(requestedEmail, 'not-a-verified-session'),
+      invoke(requestedEmail, 'fixture-session', { method: 'PUT' }),
+      invoke(null),
+    ]),
+  });
+  assert.deepEqual(responses.map(response => response.status), [401, 401, 403, 403, 401, 405, 400]);
+  assert.equal((await responses[3].json()).error, 'LEGACY_MAIL_HELD');
+  assert.equal(tokenRequests.length, 0);
+  assert.equal(graphRequests.length, 0);
+  assert.equal(records.length, 0);
 });
