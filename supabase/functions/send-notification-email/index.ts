@@ -1,4 +1,5 @@
 import { createClient } from "jsr:@supabase/supabase-js@2"
+import { claimRequesterApprovalEmail, isRequesterPlaceholder } from "./requesterApproval.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -6,7 +7,7 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
 }
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 
 console.log(`send-notification-email function v${VERSION} initialized.`);
 
@@ -31,6 +32,7 @@ Deno.serve(async (req) => {
     }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
   }
 
+  let settleApproval: ((accepted: boolean) => Promise<void>) | undefined;
   try {
     const authHeader = req.headers.get('Authorization');
     const apikey = req.headers.get('apikey');
@@ -43,21 +45,53 @@ Deno.serve(async (req) => {
     }
 
     interface EmailRequest {
-      to: string | string[];
-      subject: string;
-      html: string;
+      to?: string | string[];
+      requester_approval_po_id?: string;
+      subject?: string;
+      html?: string;
       from_email?: string;
       reply_to?: string;
     }
 
     const body: EmailRequest = await req.json();
-    const { to, subject, html, from_email } = body;
+    const { to, from_email } = body;
+    let { subject, html } = body;
 
-    if (!to) throw new Error("Target recipient email ('to') is required.");
-    if (!subject) throw new Error("Email 'subject' is required.");
-    if (!html) throw new Error("Email 'html' content is required.");
+    let recipientList: string[];
+    const isRequesterApproval = body.requester_approval_po_id !== undefined;
+    const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+      status, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
 
-    const recipientList: string[] = Array.isArray(to) ? to : [to];
+    if (isRequesterApproval) {
+      const db = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
+      const claim = await claimRequesterApprovalEmail(db, authHeader, body.requester_approval_po_id);
+      if (claim.outcome === 'denied') return json({ error: claim.reason }, claim.status);
+      if (claim.outcome === 'held') return json({ success: false, status: 'HELD', reason: claim.reason });
+      if (claim.outcome === 'duplicate') return json({ success: true, status: 'DUPLICATE' });
+
+      recipientList = [claim.address];
+      subject = claim.subject;
+      html = claim.html;
+      settleApproval = async (accepted) => {
+        try {
+          const { error } = await db.from('site_workflow_notification_outbox').update({
+            status: accepted ? 'DELIVERED' : 'FAILED',
+            delivered_at: accepted ? new Date().toISOString() : null,
+            last_error: accepted ? null : 'GRAPH_SUBMISSION_UNCONFIRMED',
+          }).eq('id', claim.id);
+          if (error) console.error('[send-notification-email] Could not record approval email outcome', claim.id);
+        } catch {
+          console.error('[send-notification-email] Could not record approval email outcome', claim.id);
+        }
+      };
+    } else {
+      if (!to) throw new Error("Target recipient email ('to') is required.");
+      if (!subject) throw new Error("Email 'subject' is required.");
+      if (!html) throw new Error("Email 'html' content is required.");
+      recipientList = Array.isArray(to) ? to : [to];
+      if (recipientList.some(isRequesterPlaceholder)) return json({ error: 'REQUESTER_EMAIL_INVALID' }, 422);
+    }
 
     // Microsoft Graph Integration & Sender Resolution
     const tenantId = Deno.env.get('AZURE_TENANT_ID');
@@ -65,7 +99,7 @@ Deno.serve(async (req) => {
     const clientSecret = Deno.env.get('AZURE_CLIENT_SECRET');
     const envSender = Deno.env.get('SYSTEM_SENDER_EMAIL');
 
-    const senderToUse = from_email || envSender || 'Procurement@splservices.com.au';
+    const senderToUse = isRequesterApproval ? 'Procurement@splservices.com.au' : from_email || envSender || 'Procurement@splservices.com.au';
 
     if (!tenantId || !clientId || !clientSecret) {
       throw new Error("Email service misconfigured: Missing Azure tenant secrets (AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET).");
@@ -105,7 +139,7 @@ Deno.serve(async (req) => {
       saveToSentItems: 'false',
     };
 
-    console.log(`[send-notification-email] Dispatching email to [${recipientList.join(', ')}] via ${senderToUse}...`);
+    console.log(`[send-notification-email] Dispatching email to ${recipientList.length} recipient(s) via ${senderToUse}...`);
     const sendUrl = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(senderToUse)}/sendMail`;
     const emailResp = await fetch(sendUrl, {
       method: 'POST',
@@ -122,7 +156,11 @@ Deno.serve(async (req) => {
       throw new Error(`Microsoft Graph API Error: ${emailResp.status} ${emailResp.statusText} - ${graphError}`);
     }
 
-    console.log(`[send-notification-email] Successfully delivered email to ${recipientList.length} recipients!`);
+    console.log(`[send-notification-email] Graph accepted email for ${recipientList.length} recipient(s).`);
+    if (settleApproval) {
+      await settleApproval(true);
+      return json({ success: true, status: 'ACCEPTED' });
+    }
 
     return new Response(JSON.stringify({ 
       success: true, 
@@ -135,6 +173,7 @@ Deno.serve(async (req) => {
     });
 
   } catch (error: any) {
+    if (settleApproval) await settleApproval(false);
     console.error("[send-notification-email] Error:", error.message);
     return new Response(JSON.stringify({ error: error.message }), { 
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
