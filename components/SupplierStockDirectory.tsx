@@ -35,6 +35,7 @@ import {
 import { calculateItemRunningStock, StockBreakdown } from '../utils/reservationUtils.ts';
 import { useReservationClock } from '../hooks/useReservationClock.ts';
 import { getSupplierOfferPrice } from '../utils/stockOffers.ts';
+import { getSnapshotCartonSizes, getSourceSupplierSku } from '../utils/supplierCartons.ts';
 import { formatCurrency } from '../utils/taxCalculations.ts';
 import { MASTER_HIERARCHY } from '../utils/hierarchyData.ts';
 import type { Item, Supplier, AttributeOption } from '../types.ts';
@@ -54,7 +55,6 @@ export interface DirectoryRow {
   category: string;
   subCategory: string;
   unitPrice: number;
-  packMultiple: number;
   breakdown: StockBreakdown;
   stockStatus: 'IN_STOCK' | 'LOW_STOCK' | 'RESERVED_PRESSURE' | 'OUT_OF_STOCK';
 }
@@ -67,7 +67,6 @@ export interface SupplierOffer {
   unitPrice: number;
   availableStock: number;
   stockStatus: 'IN_STOCK' | 'LOW_STOCK' | 'RESERVED_PRESSURE' | 'OUT_OF_STOCK';
-  packMultiple: number;
   row: DirectoryRow;
 }
 
@@ -589,7 +588,6 @@ const SupplierStockDirectory: React.FC = () => {
           category: classification.category,
           subCategory: classification.subCategory,
           unitPrice: getSupplierOfferPrice(item, sup.id, suppliers, mappings, stockSnapshots),
-          packMultiple: item.defaultOrderMultiple || breakdown.packConversionFactor || 1,
           breakdown,
           stockStatus
         });
@@ -597,15 +595,18 @@ const SupplierStockDirectory: React.FC = () => {
     });
 
     // Also include supplier snapshots that didn't have an item match
+    const snapshotCartons = getSnapshotCartonSizes(stockSnapshots || [], suppliers);
     [...(stockSnapshots || [])].sort((a, b) => Date.parse(b.snapshotDate) - Date.parse(a.snapshotDate)).forEach(snap => {
       const sup = canonicalSupMap.get(snap.supplierId) || getCanonicalSupplier(snap.supplierId, suppliers);
       if (!sup) return;
 
-      const rowKey = `${sup.id}:${snap.supplierSku}:snapshot`;
+      const rowKey = `${sup.id}:${getSourceSupplierSku(snap)}:snapshot`;
       if (processedKeys.has(rowKey)) return;
 
       const alreadyHasRow = rows.some(
-        r => r.supplierId === sup.id && (r.supplierSku === snap.supplierSku || (snap.customerStockCode && r.internalSku === snap.customerStockCode))
+        r => r.supplierId === sup.id && (snap.sourceSupplierSku
+          ? (r.breakdown.sourceSupplierSku || r.supplierSku) === getSourceSupplierSku(snap)
+          : r.supplierSku === snap.supplierSku || (snap.customerStockCode && r.internalSku === snap.customerStockCode))
       );
       if (alreadyHasRow) return;
 
@@ -614,9 +615,11 @@ const SupplierStockDirectory: React.FC = () => {
       const available = snap.availableQty ?? snap.stockOnHand ?? 0;
       const breakdown: StockBreakdown = {
         supplierSku: snap.supplierSku,
+        sourceSupplierSku: snap.sourceSupplierSku,
         snapshotDate: snap.snapshotDate || new Date().toISOString(),
         rawSnapshotQty: available,
-        packConversionFactor: snap.cartonQty || 1,
+        packConversionFactor: 1,
+        cartonQty: snapshotCartons.get(snap.id) ?? null,
         baseAvailableUnits: available,
         reservedUnits: 0,
         committedUnits: 0,
@@ -653,14 +656,13 @@ const SupplierStockDirectory: React.FC = () => {
         supplierId: sup.id,
         supplierName: sup.name,
         isDefault,
-        supplierSku: snap.supplierSku,
+        supplierSku: getSourceSupplierSku(snap),
         itemPool: classification.itemPool,
         itemCatalog: classification.itemCatalog,
         itemType: classification.itemType,
         category: classification.category,
         subCategory: classification.subCategory,
         unitPrice: snap.sellPrice || snap.unitPrice || 0,
-        packMultiple: snap.cartonQty || 1,
         breakdown,
         stockStatus
       });
@@ -932,7 +934,6 @@ const SupplierStockDirectory: React.FC = () => {
         unitPrice: row.unitPrice,
         availableStock: row.breakdown.availableOrderQty,
         stockStatus: row.stockStatus,
-        packMultiple: row.packMultiple,
         row
       };
 
@@ -1557,7 +1558,7 @@ const SupplierStockDirectory: React.FC = () => {
                           {row.breakdown.sourceConflict ? 'Unverified' : row.breakdown.availableOrderQty.toLocaleString()}
                         </span>
                         <div className="text-[9px] text-tertiary font-normal">
-                          Pack: {row.packMultiple}
+                          Carton Size: {row.breakdown.cartonQty?.toLocaleString() ?? '—'}
                         </div>
                       </td>
 
@@ -1867,6 +1868,9 @@ const SupplierStockDirectory: React.FC = () => {
                                           {/* Code */}
                                           <td className="px-2.5 py-2.5 font-mono text-[11px] text-tertiary">
                                             {offer.supplierSku}
+                                            <div className="text-[10px] text-tertiary">
+                                              Carton Size: {offer.row.breakdown.cartonQty?.toLocaleString() ?? '—'}
+                                            </div>
                                           </td>
 
                                           {/* Unit Price */}
@@ -1999,6 +2003,7 @@ const SupplierStockDirectory: React.FC = () => {
                       SKU: {row.internalSku} · Code: {row.supplierSku}
                     </p>
                     <p className="text-xs text-secondary mt-1 font-semibold">{row.supplierName}</p>
+                    <p className="mt-1 text-xs text-secondary">Carton Size: {row.breakdown.cartonQty?.toLocaleString() ?? '—'}</p>
 
                     <div className="mt-3 pt-3 border-t border-default flex items-baseline justify-between">
                       <span className="text-xs text-secondary">Unit Price:</span>

@@ -19,6 +19,10 @@ export interface CatalogueSupplierGroup<T> {
 const unassigned = { id: 'unassigned', name: 'No supplier assigned' };
 const unavailable = { id: 'unavailable', name: 'Supplier details unavailable' };
 
+export function getCatalogueGroupSupplierId(groupId: string) {
+  return groupId.startsWith('supplier:') ? groupId.slice('supplier:'.length) : null;
+}
+
 export function groupCatalogueItems<T extends CatalogueItem>(
   items: readonly T[],
   confirmedLinks: readonly CatalogueSupplierLink[],

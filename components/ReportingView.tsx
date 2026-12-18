@@ -1,5 +1,6 @@
 import { useReservationClock } from '../hooks/useReservationClock.ts';
 import { getSupplierOfferPrice } from '../utils/stockOffers.ts';
+import { getSnapshotCartonSizes, getSourceSupplierSku } from '../utils/supplierCartons.ts';
 import { getCanonicalSupplier } from '../utils/suppliers.ts';
 import React, { useEffect, useMemo, useState, useRef, Fragment, type ComponentType } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -83,6 +84,7 @@ interface StockReservationReportRow extends ReportRow {
     effectiveStock: number;
     availableOrderableQty: number;
     packMultiple: number;
+    cartonQty: number | '';
     reservationPressure: 'CRITICAL' | 'HIGH' | 'RESERVED' | 'HEALTHY' | 'UNAVAILABLE';
     totalReservedValue: number;
     effectiveValue: number;
@@ -753,12 +755,13 @@ const buildLinenInjectionRows = (pos: PORequest[], itemsList: Item[]): LinenInje
 };
 
 const buildSupplierInventoryRows = (
-    snapshots: any[],
-    suppliersList: any[]
+    snapshots: SupplierStockSnapshot[],
+    suppliersList: Supplier[]
 ): ReportRow[] => {
-    const latestMap = new Map<string, any>();
+    const cartonSizes = getSnapshotCartonSizes(snapshots, suppliersList);
+    const latestMap = new Map<string, SupplierStockSnapshot>();
     snapshots.forEach((s) => {
-        const key = `${s.supplierId}:${s.supplierSku}`;
+        const key = `${s.supplierId}:${getSourceSupplierSku(s).trim().toUpperCase()}`;
         const existing = latestMap.get(key);
         if (!existing || new Date(s.snapshotDate).getTime() > new Date(existing.snapshotDate).getTime()) {
             latestMap.set(key, s);
@@ -774,13 +777,14 @@ const buildSupplierInventoryRows = (
             id: snap.id,
             supplierId: snap.supplierId,
             supplier: supplier ? (getCanonicalSupplier(supplier.id, suppliersList)?.name || supplier.name) : 'Unknown Supplier',
-            supplierSku: snap.supplierSku,
+            supplierSku: getSourceSupplierSku(snap),
             productName: snap.productName || 'Unknown Product',
             customerStockCode: snap.customerStockCode || '',
             soh,
             available: Number(snap.availableQty ?? snap.stockOnHand ?? 0),
             committed: Number(snap.committedQty || 0),
             backOrdered: Number(snap.backOrderedQty || 0),
+            cartonQty: cartonSizes.get(snap.id) ?? '',
             sellPrice,
             totalValue: soh * sellPrice,
             snapshotDate: snap.snapshotDate ? new Date(snap.snapshotDate).toLocaleDateString() : '-'
@@ -839,6 +843,7 @@ const buildStockReservationRows = (
                 if (!existing.internalSku.split(' / ').includes(item.sku)) existing.internalSku += ` / ${item.sku}`;
                 const aliasPrice = getSupplierOfferPrice(item, supId, suppliersList, mappingsList, snapshots);
                 if (Math.abs(aliasPrice - existing.unitPrice) > 0.000001) { existing.unitPrice = 0; existing.effectiveValue = 0; existing.totalReservedValue = 0; existing.priceStatus = 'Multiple offer prices'; }
+                if (existing.cartonQty !== running.cartonQty) existing.cartonQty = '';
                 return;
             }
             processedKeys.add(rowKey);
@@ -872,6 +877,7 @@ const buildStockReservationRows = (
                 effectiveStock: running.effectiveStockUnits,
                 availableOrderableQty: running.availableOrderQty,
                 packMultiple: running.packConversionFactor,
+                cartonQty: running.cartonQty ?? '',
                 reservationPressure: pressure,
                 totalReservedValue: running.reservedUnits * unitPrice,
                 effectiveValue: running.availableOrderQty * unitPrice,
@@ -1169,6 +1175,7 @@ const getCsvColumns = (report: ReportType, data: ReportRow[]): CsvColumn[] => {
             { key: 'productName', label: 'Product Name' },
             { key: 'category', label: 'Category' },
             { key: 'baselineSoh', label: 'Baseline SOH' },
+            { key: 'cartonQty', label: 'Carton Size' },
             { key: 'activeReservedUnits', label: 'Active Reserved Units (incl. PR holds)' },
             { key: 'activeReservedPOs', label: 'Active Reserved PO Count' },
             { key: 'committedActiveUnits', label: 'On Order' },
@@ -1193,6 +1200,7 @@ const getCsvColumns = (report: ReportType, data: ReportRow[]): CsvColumn[] => {
             { key: 'available', label: 'Available' },
             { key: 'committed', label: 'Committed' },
             { key: 'backOrdered', label: 'Back Ordered' },
+            { key: 'cartonQty', label: 'Carton Size' },
             { key: 'sellPrice', label: 'Sell Price' },
             { key: 'totalValue', label: 'Total Value' },
             { key: 'snapshotDate', label: 'As Of' }
@@ -3890,6 +3898,7 @@ const ReportTable = ({ activeReport, rows }: { activeReport: ReportType; rows: R
                         <th className="px-5 py-4 text-center">Active Reserved (incl. PR holds)</th>
                         <th className="px-5 py-4 text-center">On Order</th>
                         <th className="px-5 py-4 text-center">Net Available</th>
+                        <th className="px-5 py-4 text-center" title="Units per supplier carton">Carton Size</th>
                         <th className="px-5 py-4 text-right">Unit Price</th>
                         <th className="px-5 py-4 text-right">Available Value</th>
                         <th className="px-5 py-4 text-center">Stock Pressure</th>
@@ -3905,6 +3914,7 @@ const ReportTable = ({ activeReport, rows }: { activeReport: ReportType; rows: R
                         <th className="px-5 py-4 text-center">Available</th>
                         <th className="px-5 py-4 text-center">Committed</th>
                         <th className="px-5 py-4 text-center">Back Ordered</th>
+                        <th className="px-5 py-4 text-center" title="Units per supplier carton">Carton Size</th>
                         <th className="px-5 py-4 text-right">Sell Price</th>
                         <th className="px-5 py-4 text-right">Total Value</th>
                         <th className="px-5 py-4">As Of</th>
@@ -4408,6 +4418,7 @@ const StockReservationRowView = ({ row }: { row: StockReservationReportRow }) =>
         <td className="px-5 py-3 text-center font-bold text-emerald-600">
             {row.sourceIssue ? 'Unverified' : numberValue(row.availableOrderableQty)}
         </td>
+        <td className="px-5 py-3 text-center text-secondary">{typeof row.cartonQty === 'number' ? numberValue(row.cartonQty) : '—'}</td>
         <td className="px-5 py-3 text-right font-medium">{row.unitPrice > 0 ? currency(row.unitPrice) : (row.priceStatus === 'Multiple offer prices' ? 'Varies' : 'Unpriced')}</td>
         <td className="px-5 py-3 text-right font-bold text-gray-900 dark:text-white">{row.unitPrice > 0 ? currency(row.effectiveValue) : '—'}</td>
         <td className="px-5 py-3 text-center">
@@ -4440,6 +4451,7 @@ const SupplierInventoryRowView = ({ row }: { row: any }) => (
         <td className="px-5 py-3 text-center font-bold text-emerald-600">{numberValue(row.available)}</td>
         <td className="px-5 py-3 text-center text-secondary">{numberValue(row.committed)}</td>
         <td className="px-5 py-3 text-center text-orange-500">{numberValue(row.backOrdered)}</td>
+        <td className="px-5 py-3 text-center text-secondary">{typeof row.cartonQty === 'number' ? numberValue(row.cartonQty) : '—'}</td>
         <td className="px-5 py-3 text-right font-medium">{currency(row.sellPrice)}</td>
         <td className="px-5 py-3 text-right font-bold text-gray-900 dark:text-white">{currency(row.totalValue)}</td>
         <td className="px-5 py-3 text-xs text-tertiary dark:text-gray-500 whitespace-nowrap">{row.snapshotDate}</td>

@@ -9,7 +9,8 @@ const suppliers = new Map([['alpha', alpha], ['alpha-alias', alpha], ['beta', be
 const columns = ['SKU', 'Name', 'Status', 'Unit Price'];
 
 function readExport(items, links) {
-  const workbook = buildCatalogueWorkbook(items, columns, links, suppliers);
+  const cartons = new Map([['sheet:alpha', 24], ['sheet:beta', 12]]);
+  const workbook = buildCatalogueWorkbook(items, columns, links, suppliers, (itemId, supplierId) => cartons.get(`${itemId}:${supplierId}`) ?? null);
   return XLSX.read(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }), { type: 'buffer' });
 }
 
@@ -29,18 +30,18 @@ test('exports catalogue fields and one row per canonical item and supplier on a 
   assert.deepEqual(
     XLSX.utils.sheet_to_json(workbook.Sheets['Item Catalogue']),
     [
-      { ...items[0].fields, Supplier: 'Alpha Supplies', 'Item ID': 'sheet' },
-      { ...items[0].fields, Supplier: 'Beta Textiles', 'Item ID': 'sheet' },
+      { ...items[0].fields, Supplier: 'Alpha Supplies', 'Carton Size': 24, 'Item ID': 'sheet' },
+      { ...items[0].fields, Supplier: 'Beta Textiles', 'Carton Size': 12, 'Item ID': 'sheet' },
       { ...items[2].fields, Supplier: 'Supplier details unavailable', 'Item ID': 'mat' },
       { ...items[1].fields, Supplier: 'No supplier assigned', 'Item ID': 'towel' },
     ],
   );
 });
 
-test('retains the supplier and item ID headers when filters exclude all items', () => {
+test('retains supplier, carton size and item ID headers when filters exclude all items', () => {
   const workbook = readExport([], []);
   assert.deepEqual(workbook.SheetNames, ['Item Catalogue']);
   assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['Item Catalogue'], { header: 1 }), [
-    ['SKU', 'Name', 'Supplier', 'Status', 'Unit Price', 'Item ID'],
+    ['SKU', 'Name', 'Supplier', 'Status', 'Unit Price', 'Carton Size', 'Item ID'],
   ]);
 });
