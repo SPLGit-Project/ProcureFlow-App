@@ -20,7 +20,7 @@ for (const file of ['suppliers', 'stockOffers', 'reservationUtils', 'supplierDra
   fs.writeFileSync(path.join(temp, `${file}.mjs`), code);
 }
 const { calculateItemRunningStock, isPOReservingStock } = await import(pathToFileURL(path.join(temp, 'reservationUtils.mjs')));
-const { getSupplierOfferPrice } = await import(pathToFileURL(path.join(temp, 'stockOffers.mjs')));
+const { getSupplierOfferPrice, resolveStockPool } = await import(pathToFileURL(path.join(temp, 'stockOffers.mjs')));
 const { getSupplierScopedDraft } = await import(pathToFileURL(path.join(temp, 'supplierDraft.mjs')));
 const draft = { selectedSupplierId: 'simba', cart: [{itemId:'scrub',unitPrice:8.99}], quantityDrafts:{line:'120'}, selectedSiteId:'site', comments:'Requirement' };
 await check('Opening NCC from another supplier never restores the old priced cart', () => {
@@ -103,6 +103,16 @@ await check('Another supplier never reduces this supplier stock', () => assert.e
 await check('Offer price uses the selected supplier snapshot', () => assert.equal(getSupplierOfferPrice({ id: 'a', supplierId: 'supplier', unitPrice: 5.56 }, 'alias', suppliers, maps, [snapshot]), 7.21));
 await check('Unknown alternate price cannot borrow the default catalogue price', () => assert.equal(getSupplierOfferPrice({ id: 'a', supplierId: 'supplier', unitPrice: 5.56 }, 'other', suppliers, maps, [snapshot]), 0));
 await check('Latest supplier price wins', () => assert.equal(getSupplierOfferPrice({ id: 'a' }, 'supplier', suppliers, maps, [snapshot, { ...snapshot, id: 'new', snapshotDate: '2026-10-06', sellPrice: 8 }]), 8));
+
+await check('Carton is taken from the selected supplier pool and unknowns remain blank', () => {
+  const pool = (rows) => resolveStockPool('a', 'supplier', suppliers, maps, rows);
+  assert.equal(pool([{ ...snapshot, cartonQty: 12 }]).cartonQty, 12);
+  assert.equal(pool([{ ...snapshot, cartonQty: null }]).cartonQty, null);
+  assert.equal(pool([{ ...snapshot, cartonQty: 0 }]).cartonQty, null);
+  assert.equal(pool([{ ...snapshot, cartonQty: 12 }, { ...snapshot, id: 'different', cartonQty: 24 }]).cartonQty, null);
+  assert.equal(pool([{ ...snapshot, cartonQty: 12 }, { ...snapshot, id: 'unknown', cartonQty: null }]).cartonQty, null);
+  assert.equal(pool([{ ...snapshot, cartonQty: 12 }, { ...snapshot, supplierId: 'other', cartonQty: 24 }]).cartonQty, 12);
+});
 
 const pg = new PGlite();
 const uuid = n => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;

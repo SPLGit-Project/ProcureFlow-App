@@ -35,7 +35,14 @@ export function resolveStockPool(itemId: string, supplierId: string,
   const sameDateMatches = snapshot ? matches.filter(s => Date.parse(s.snapshotDate) === Date.parse(snapshot.snapshotDate) && (!isNcc || s.stockType === snapshot.stockType)) : [];
   const ambiguousMapping = new Set(sameDateMatches.map(s => code(s.sourceSupplierSku || s.supplierSku))).size > 1;
   const hasConflict = ambiguousMapping || new Set(peers.map(s => Number(s.availableQty ?? s.stockOnHand ?? 0))).size > 1;
-  return { mapping, snapshot, supplierIds: ids, itemIds, canonical,
+  const cartonRows = peers.length ? peers : snapshot ? [snapshot] : [];
+  const cartonValues = cartonRows.map(row => Number(row.cartonQty));
+  const distinctCartons = new Set(cartonValues);
+  const cartonQty = !hasConflict && cartonValues.length > 0 &&
+    cartonValues.every(value => Number.isFinite(value) && value > 0) && distinctCartons.size === 1
+    ? cartonValues[0]
+    : null;
+  return { mapping, snapshot, supplierIds: ids, itemIds, canonical, cartonQty,
     hasConflict, priceVaries: new Set(peers.map(s => Number(s.sellPrice ?? s.unitPrice ?? 0))).size > 1,
     key: `${canonical}:${code(poolSku) || itemId}${isNcc && poolCustomerCode ? ':' + poolCustomerCode : ''}` };
 }
