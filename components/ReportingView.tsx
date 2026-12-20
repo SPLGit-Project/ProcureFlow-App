@@ -1467,7 +1467,7 @@ const MultiSiteSlicer: React.FC<MultiSiteSlicerProps> = ({
 };
 
 const ReportingView = () => {
-    const { pos, allPos, stockPos, isStockReady, sites, cachedReports, cachedRunTimes, setReportCache, stockSnapshots, mappings, items, suppliers, availability, hasPermission } = useApp();
+    const { pos, allPos, stockPos, isStockReady, sites, cachedReports, cachedRunTimes, setReportCache, stockSnapshots, mappings, items, suppliers, availability, currentUser, hasPermission } = useApp();
     const navigate = useNavigate();
     const reportPos = (allPos && allPos.length > 0) ? allPos : pos;
     useSetPageMeta({ disableBodyScroll: true });
@@ -2056,6 +2056,9 @@ const ReportingView = () => {
                             <div className="border-t border-gray-200 dark:border-gray-800 my-2 pt-2 text-[10px] font-black text-gray-400 uppercase tracking-widest px-4">Supplier Insights</div>
                             <ReportButton active={activeReport === 'STOCK_RESERVATIONS'} icon={Layers} label="Dynamic Stock & Reservations" onClick={() => switchReport('STOCK_RESERVATIONS')} />
                             <ReportButton active={activeReport === 'SUPPLIER_INVENTORY'} icon={Package} label="Supplier Available Inventory" onClick={() => switchReport('SUPPLIER_INVENTORY')} />
+                            {currentUser?.role === 'ADMIN' && (currentUser.realRole ?? currentUser.role) === 'ADMIN' && (
+                                <ReportButton active={false} icon={FileText} label="Supplier Source Files" onClick={() => navigate('/reports/supplier-source-files')} />
+                            )}
                             <ReportButton active={activeReport === 'SUPPLIER_ITEM_MAPPING'} icon={ArrowRightLeft} label="Supplier Item Mapping" onClick={() => switchReport('SUPPLIER_ITEM_MAPPING')} />
                             <ReportButton active={activeReport === 'SUPPLIER_PRICE_VARIANCE'} icon={TrendingUp} label="Supplier Price Variance" onClick={() => switchReport('SUPPLIER_PRICE_VARIANCE')} />
                         </div>
