@@ -84,8 +84,9 @@ await check('A Simba arrivals-only workbook cannot replace a current-stock snaps
 });
 
 const suppliers = [{ id: 'supplier', name: 'HOST Supplies' }, { id: 'alias', name: 'HOST Supplies Pty Ltd' }, { id: 'other', name: 'Other' }];
-const maps = ['a', 'b'].map((id, i) => ({ id, productId: id, supplierId: i ? 'alias' : 'supplier', supplierSku: 'POOL', mappingStatus: 'CONFIRMED', packConversionFactor: 1 }));
-const snapshot = { id: 'snap', supplierId: 'supplier', supplierSku: 'POOL', snapshotDate: '2026-10-05T00:00:00Z', availableQty: 100, stockOnHand: 500, sellPrice: 7.21 };
+const maps = ['a', 'b'].map((id, i) => ({ id, productId: id, supplierId: i ? 'alias' : 'supplier', supplierSku: 'POOL', internalSku: 'SHARED', mappingStatus: 'CONFIRMED', packConversionFactor: 1 }));
+const singleMap = [maps[0]];
+const snapshot = { id: 'snap', supplierId: 'supplier', supplierSku: 'POOL', customerStockCode: 'SHARED', snapshotDate: '2026-10-05T00:00:00Z', availableQty: 100, stockOnHand: 500, sellPrice: 7.21 };
 const po = { id: 'po', supplierId: 'alias', status: 'APPROVED_PENDING_CONCUR_REQUEST', reservationExpiresAt: '2099-01-01T00:00:00Z', lines: [{ itemId: 'b', quantityOrdered: 30, quantityReceived: 0 }] };
 const calc = (snap = snapshot, pos = [po], item = 'a') => calculateItemRunningStock(item, 'supplier', suppliers, maps, [snap], pos);
 await check('Explicit zero available never falls back to positive SOH', () => assert.equal(calc({ ...snapshot, availableQty: 0 }).baseAvailableUnits, 0));
@@ -100,36 +101,36 @@ await check('Pre-snapshot issued units remain On Order without a second deductio
 await check('Pending state with an issued PO still counts as On Order', () => assert.equal(calc(snapshot, [{ ...issued, status: 'APPROVED_PENDING_CONCUR' }]).onOrderUnits, 30));
 await check('Force-closed lines have no outstanding commitment', () => assert.equal(calc(snapshot, [{ ...issued, lines: issued.lines.map(l => ({ ...l, isForceClosed: true })) }]).onOrderUnits, 0));
 await check('Another supplier never reduces this supplier stock', () => assert.equal(calc(snapshot, [{ ...po, supplierId: 'other' }]).effectiveStockUnits, 100));
-await check('Offer price uses the selected supplier snapshot', () => assert.equal(getSupplierOfferPrice({ id: 'a', supplierId: 'supplier', unitPrice: 5.56 }, 'alias', suppliers, maps, [snapshot]), 7.21));
-await check('Unknown alternate price cannot borrow the default catalogue price', () => assert.equal(getSupplierOfferPrice({ id: 'a', supplierId: 'supplier', unitPrice: 5.56 }, 'other', suppliers, maps, [snapshot]), 0));
-await check('Latest supplier price wins', () => assert.equal(getSupplierOfferPrice({ id: 'a' }, 'supplier', suppliers, maps, [snapshot, { ...snapshot, id: 'new', snapshotDate: '2026-10-06', sellPrice: 8 }]), 8));
+await check('Offer price uses the selected supplier snapshot', () => assert.equal(getSupplierOfferPrice({ id: 'a', supplierId: 'supplier', unitPrice: 5.56 }, 'alias', suppliers, singleMap, [snapshot]), 7.21));
+await check('Unknown alternate price cannot borrow the default catalogue price', () => assert.equal(getSupplierOfferPrice({ id: 'a', supplierId: 'supplier', unitPrice: 5.56 }, 'other', suppliers, singleMap, [snapshot]), 0));
+await check('Latest supplier price wins', () => assert.equal(getSupplierOfferPrice({ id: 'a' }, 'supplier', suppliers, singleMap, [snapshot, { ...snapshot, id: 'new', snapshotDate: '2026-10-06', sellPrice: 8 }]), 8));
 
 await check('Contradictory customer code and name cannot select an offer price', () => {
   const item = { id: 'a', sku: 'ITEM-A', name: 'Bath robe', supplierId: 'supplier' };
   const first = { ...snapshot, id: 'a-stock-row', productName: 'Bath robe', customerStockCode: 'OTHER', sellPrice: 20.55 };
   const other = { ...snapshot, id: 'b-other-row', productName: 'Different product', customerStockCode: 'ITEM-A', sellPrice: 2.55 };
-  assert.equal(resolveStockPool('a', 'supplier', suppliers, maps, [first, other], item).hasConflict, true);
-  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 0);
+  assert.equal(resolveStockPool('a', 'supplier', suppliers, singleMap, [first, other], item).hasConflict, true);
+  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, singleMap, [first, other]), 0);
 });
 
 await check('Indistinguishable offers with different prices are unavailable', () => {
   const item = { id: 'a', sku: 'ITEM-A', name: 'Bath robe', supplierId: 'supplier' };
   const first = { ...snapshot, id: 'a', productName: 'Bath robe', customerStockCode: 'ITEM-A', sellPrice: 20.55 };
   const other = { ...first, id: 'b', sellPrice: 2.55 };
-  assert.equal(resolveStockPool('a', 'supplier', suppliers, maps, [first, other], item).hasPriceConflict, true);
-  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 0);
+  assert.equal(resolveStockPool('a', 'supplier', suppliers, singleMap, [first, other], item).hasPriceConflict, true);
+  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, singleMap, [first, other]), 0);
 });
 
-await check('A distinct customer offer can be selected from the same stock pool', () => {
+await check('A distinct customer offer remains selectable with its own verified source', () => {
   const item = { id: 'a', sku: 'ITEM-A', name: 'Bath robe', supplierId: 'supplier' };
-  const first = { ...snapshot, id: 'a', productName: 'Bath robe', customerStockCode: 'ITEM-A', sellPrice: 20.55 };
-  const other = { ...first, id: 'b', customerStockCode: 'ITEM-B', sellPrice: 2.55 };
-  assert.equal(resolveStockPool('a', 'supplier', suppliers, maps, [first, other], item).hasPriceConflict, false);
-  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 20.55);
+  const first = { ...snapshot, id: 'a', productName: 'Bath robe', customerStockCode: 'ITEM-A', sourceSupplierSku: 'SOURCE-A', sellPrice: 20.55 };
+  const other = { ...first, id: 'b', customerStockCode: 'ITEM-B', sourceSupplierSku: 'SOURCE-B', sellPrice: 2.55 };
+  assert.equal(resolveStockPool('a', 'supplier', suppliers, singleMap, [first, other], item).hasPriceConflict, false);
+  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, singleMap, [first, other]), 20.55);
 });
 
 await check('Carton is taken from the selected supplier pool and unknowns remain blank', () => {
-  const pool = (rows) => resolveStockPool('a', 'supplier', suppliers, maps, rows);
+  const pool = (rows) => resolveStockPool('a', 'supplier', suppliers, singleMap, rows);
   assert.equal(pool([{ ...snapshot, cartonQty: 12 }]).cartonQty, 12);
   assert.equal(pool([{ ...snapshot, cartonQty: null }]).cartonQty, null);
   assert.equal(pool([{ ...snapshot, cartonQty: 0 }]).cartonQty, null);
@@ -165,8 +166,9 @@ await pg.exec('ALTER TABLE po_requests DROP updated_at; ALTER TABLE roles DROP s
 await pg.query('INSERT INTO users VALUES ($1,$2,\'Fixture Requester\',\'APPROVED\',\'REQUESTER\',\'{}\')', [user, auth]);
 await pg.query('INSERT INTO roles VALUES (\'REQUESTER\',\'{}\')');
 await pg.query('INSERT INTO suppliers VALUES ($1,\'HOST Supplies\'),($2,\'HOST Supplies Pty Ltd\')', [supplier, alias]);
+await pg.query(`INSERT INTO items VALUES ($1,'SHARED','Shared item A'),($2,'SHARED','Shared item B')`, [item,otherItem]);
 await pg.query(`INSERT INTO supplier_product_map VALUES ($1,$2,$3,'POOL',NULL,'CONFIRMED',false,1,1),($4,$5,$6,'POOL',NULL,'CONFIRMED',false,1,1)`, [uuid(9), item, supplier, uuid(10), otherItem, alias]);
-await pg.query(`INSERT INTO stock_snapshots VALUES ($1,$2,'POOL',NULL,NULL,now()-interval '1 day',100,500,NULL,NULL,NULL)`, [uuid(11), supplier]);
+await pg.query(`INSERT INTO stock_snapshots VALUES ($1,$2,'POOL','SHARED',NULL,now()-interval '1 day',100,500,NULL,NULL,NULL)`, [uuid(11), supplier]);
 await pg.query(`INSERT INTO po_requests(id,display_id,status,requester_id,supplier_id,approved_at,reservation_expires_at,auto_cancelled_at) VALUES ($1,'FIXTURE','CANCELLED',$2,$3,now()-interval '4 days',now()-interval '2 days',now()-interval '2 days')`, [request, user, supplier]);
 await pg.query(`INSERT INTO po_lines VALUES($1,$2,$3,'A',60,0,false,NULL),($4,$2,$5,'B',60,0,false,NULL)`, [uuid(12), request, item, uuid(13), otherItem]);
 await pg.query(`INSERT INTO po_approvals VALUES($1,$2,'Approver','APPROVED',now()-interval '4 days','Original')`, [uuid(14), request]);

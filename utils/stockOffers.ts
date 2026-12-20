@@ -17,7 +17,7 @@ export function resolveStockPool(itemId: string, supplierId: string,
   const mappedSku = code(mapping?.supplierSku);
   const exact = mappedSku ? candidates.filter(s => code(s.supplierSku) === mappedSku) : [];
   const targets = new Set([mapping?.supplierSku, mapping?.supplierCustomerStockCode, mapping?.internalSku, item?.sku].map(code).filter(Boolean));
-  let matches = exact.length ? exact : candidates.filter(s =>
+  let matches = !mapping ? [] : exact.length ? exact : candidates.filter(s =>
     [s.supplierSku, s.customerStockCode, s.customerStockCodeRaw, s.customerStockCodeNorm].some(c => {
       const candidateCode = code(c);
       return candidateCode !== '' && targets.has(candidateCode);
@@ -46,21 +46,45 @@ export function resolveStockPool(itemId: string, supplierId: string,
   if (itemMatches.length && !ambiguousCustomer) matches = itemMatches;
   const snapshot = matches.sort((a, b) => Date.parse(b.snapshotDate) - Date.parse(a.snapshotDate) ||
     (isNcc ? Number(b.stockType === 'CUSTOM') - Number(a.stockType === 'CUSTOM') : 0) || (a.id || '').localeCompare(b.id))[0];
-  const conflictingIdentity = !!snapshot && !!item?.name && code(snapshot.productName) !== code(item.name) &&
-    unqualified.some(row => Date.parse(row.snapshotDate) === Date.parse(snapshot.snapshotDate) &&
-      code(row.productName) === code(item.name) && !!customerCode(row) && customerCode(row) !== customerCode(snapshot));
-  const poolSku = snapshot?.sourceSupplierSku || snapshot?.supplierSku || mapping?.supplierSku;
-  const poolCustomerCode = code(snapshot?.customerStockCode || snapshot?.customerStockCodeRaw || snapshot?.customerStockCodeNorm);
+  const sourceCode = (row: SupplierStockSnapshot) => code(row.sourceSupplierSku) || code(row.supplierSku);
+  const poolSku = snapshot ? sourceCode(snapshot) : mappedSku;
+  const poolCustomerCode = snapshot ? customerCode(snapshot) : '';
   const itemIds = new Set([itemId]);
-  if (poolSku) mappings.filter(m => ids.has(m.supplierId) && m.mappingStatus === 'CONFIRMED' && (isNcc
-    ? !!poolCustomerCode && [m.supplierCustomerStockCode, m.supplierSku, m.internalSku].some(c => code(c) === poolCustomerCode)
-    : code(m.supplierSku) === code(snapshot?.supplierSku || poolSku)))
-    .forEach(m => itemIds.add(m.productId));
-  const peers = snapshot ? snapshots.filter(s => ids.has(s.supplierId) && code(s.sourceSupplierSku || s.supplierSku) === code(poolSku) &&
-    Date.parse(s.snapshotDate) === Date.parse(snapshot.snapshotDate) && (!isNcc || code(s.customerStockCode || s.customerStockCodeRaw || s.customerStockCodeNorm) === poolCustomerCode)) : [];
+  let unresolvedMembership = false;
+  // A supplier SKU is not proof that two catalogue items share physical stock.
+  // Resolve each other mapping through its customer identity and latest source
+  // row; if the relationship cannot be established, do not offer this pool.
+  if (snapshot && poolSku) {
+    const related = mappings.filter(m => ids.has(m.supplierId) && m.mappingStatus === 'CONFIRMED' &&
+      code(m.supplierSku) !== '' && code(m.supplierSku) === code(snapshot.supplierSku));
+    for (const other of related) {
+      if (other.productId === itemId) continue;
+      const otherCustomer = code(other.supplierCustomerStockCode) || code(other.internalSku);
+      if (poolCustomerCode && otherCustomer === poolCustomerCode) {
+        itemIds.add(other.productId);
+        continue;
+      }
+      if (isNcc) continue; // NCC pools already have an explicit customer identity.
+      const evidence = otherCustomer ? snapshots.filter(row => ids.has(row.supplierId) &&
+        code(row.supplierSku) === code(other.supplierSku) && customerCode(row) === otherCustomer) : [];
+      const latest = Math.max(...evidence.map(row => Date.parse(row.snapshotDate)).filter(Number.isFinite));
+      const sourceKeys = new Set(evidence.filter(row => Date.parse(row.snapshotDate) === latest)
+        .map(sourceCode).filter(Boolean));
+      if (sourceKeys.size !== 1 || sourceKeys.has(code(poolSku))) unresolvedMembership = true;
+    }
+    if (isNcc && poolCustomerCode) mappings.filter(m => ids.has(m.supplierId) && m.mappingStatus === 'CONFIRMED' &&
+      [m.supplierCustomerStockCode, m.supplierSku, m.internalSku].some(c => code(c) === poolCustomerCode))
+      .forEach(m => itemIds.add(m.productId));
+  }
+  const sourceRows = snapshot ? snapshots.filter(s => ids.has(s.supplierId) && sourceCode(s) === code(poolSku) &&
+    Date.parse(s.snapshotDate) === Date.parse(snapshot.snapshotDate)) : [];
+  // Different customer codes against one native/fallback SKU do not establish
+  // whether the quantities describe one physical pool or separate stock.
+  const unresolvedSource = !isNcc && sourceRows.some(row => customerCode(row) !== poolCustomerCode);
+  const peers = sourceRows.filter(row => customerCode(row) === poolCustomerCode);
   const sameDateMatches = snapshot ? datedMatches.filter(s => Date.parse(s.snapshotDate) === Date.parse(snapshot.snapshotDate) && (!isNcc || s.stockType === snapshot.stockType)) : [];
-  const ambiguousMapping = new Set(sameDateMatches.map(s => code(s.sourceSupplierSku || s.supplierSku))).size > 1;
-  const hasConflict = missingIdentity || ambiguousCustomer || conflictingIdentity || ambiguousMapping || new Set(peers.map(s => Number(s.availableQty ?? s.stockOnHand ?? 0))).size > 1;
+  const ambiguousMapping = new Set(sameDateMatches.map(s => sourceCode(s))).size > 1;
+  const hasConflict = missingIdentity || ambiguousCustomer || unresolvedMembership || unresolvedSource || ambiguousMapping || new Set(peers.map(s => Number(s.availableQty ?? s.stockOnHand ?? 0))).size > 1;
   const hasPriceConflict = new Set(sameDateMatches.map(s => {
     const price = s.sellPrice ?? s.unitPrice;
     return price == null ? 'missing' : String(Number(price));

@@ -15,12 +15,12 @@ const item = { id: u(1), sku: 'BR7', name: 'Bath robe' };
 const suppliers = [{ id:u(2), name:'Simba Accommodation' }, {id:u(3), name:'Simba Accommodation Pty Ltd'}];
 const mappings = [
   { id:u(4), productId:item.id, supplierId:u(2), supplierSku:'POOL', mappingStatus:'CONFIRMED', packConversionFactor:2 },
-  { id:u(5), productId:u(6), supplierId:u(3), supplierSku:'POOL', mappingStatus:'CONFIRMED', packConversionFactor:2 },
+  { id:u(5), productId:u(6), supplierId:u(3), supplierSku:'POOL', internalSku:'BR7', mappingStatus:'CONFIRMED', packConversionFactor:2 },
 ];
 const row = (id, date, name, customer, qty, price, supplierId=u(2), type=null) => ({ id:u(id), supplierId, supplierSku:'POOL', sourceSupplierSku:'NATIVE', productName:name, customerStockCode:customer, customerStockCodeRaw:customer, snapshotDate:date, availableQty:qty, stockOnHand:qty, sellPrice:price, cartonQty:12, stockType:type });
 const fixtures = [
   { name:'newer renamed row wins within the same customer identity', rows:[row(10,'2026-12-01T00:00:00Z','Bath robe','BR7',547,20),row(11,'2026-12-14T00:00:00Z','Bath robe revised','BR7',10000,2.55,u(3))], id:u(11), qty:20000, price:2.55 },
-  { name:'customer code resolves distinct same-day offers', rows:[row(12,'2026-12-14T00:00:00Z','Bath robe','BR7',100,2.55),row(13,'2026-12-14T00:00:00Z','Bath robe','OTHER',100,20)], id:u(12), qty:200, price:2.55 },
+  { name:'different customer codes on one source cannot establish shared or separate pools', rows:[row(12,'2026-12-14T00:00:00Z','Bath robe','BR7',100,2.55),row(13,'2026-12-14T00:00:00Z','Bath robe','OTHER',100,20)], conflict:true },
   { name:'conflicting code and name cannot silently select an offer', rows:[row(14,'2026-12-14T00:00:00Z','Bath robe','OTHER',100,20),row(15,'2026-12-14T00:00:00Z','Other','BR7',100,2.55)], conflict:true },
   { name:'newer missing customer identity fails closed', rows:[row(16,'2026-12-01T00:00:00Z','Bath robe','BR7',100,20),row(17,'2026-12-14T00:00:00Z','Bath robe revised',null,100,2.55)], conflict:true },
   { name:'different customers without matching identity fail closed', rows:[row(18,'2026-12-14T00:00:00Z','Bath robe','OTHER',100,20),row(19,'2026-12-14T00:00:00Z','Bath robe','THIRD',100,2.55)], conflict:true },
@@ -45,7 +45,7 @@ test('same supplier fixtures agree between client and actual SQL migration', asy
     await db.exec(capacity);
     assert.equal((await db.query("SELECT proacl::text AS acl FROM pg_proc WHERE oid='private.stock_pool(uuid,uuid)'::regprocedure")).rows[0].acl, grantsBefore);
     await db.query('INSERT INTO suppliers VALUES ($1,$2),($3,$4)', [u(2),suppliers[0].name,u(3),suppliers[1].name]);
-    await db.query('INSERT INTO items VALUES ($1,$2,$3),($4,$5,$6)', [item.id,item.sku,item.name,u(6),'OTHER-ITEM','Different catalogue name']);
+    await db.query('INSERT INTO items VALUES ($1,$2,$3),($4,$5,$6)', [item.id,item.sku,item.name,u(6),'BR7','Different catalogue name']);
     for (const m of mappings) await db.query('INSERT INTO supplier_product_map VALUES ($1,$2,$3,$4,NULL,$5,false,1,$6)', [m.id,m.productId,m.supplierId,m.supplierSku,m.mappingStatus,m.packConversionFactor]);
     for (const fixture of fixtures) for (const rows of [fixture.rows, [...fixture.rows].reverse()]) {
       await db.exec('DELETE FROM stock_snapshots');
@@ -68,6 +68,13 @@ test('same supplier fixtures agree between client and actual SQL migration', asy
         assert.equal(getSupplierOfferPrice(item,u(2),suppliers,mappings,rows), 0, fixture.name);
       }
     }
+    // A matching row without a confirmed mapping is never a verified offer.
+    await db.query("UPDATE supplier_product_map SET mapping_status='PENDING' WHERE id=$1",[u(4)]);
+    const unmappedClient = resolveStockPool(item.id,u(2),suppliers,[],fixtures[0].rows,item);
+    const unmappedDatabase = (await db.query('SELECT * FROM private.stock_pool($1,$2)',[item.id,u(2)])).rows[0];
+    assert.equal(unmappedClient.snapshot,undefined);
+    assert.equal(unmappedDatabase.snapshot_at,null);
+    await db.query("UPDATE supplier_product_map SET mapping_status='CONFIRMED' WHERE id=$1",[u(4)]);
     // Blank customer or supplier codes must never match an unrelated stock row.
     // The server guard must fail closed when the confirmed SKU has no snapshot.
     await db.query('UPDATE items SET sku=NULL WHERE id=$1',[item.id]);
@@ -136,6 +143,82 @@ test('same supplier fixtures agree between client and actual SQL migration', asy
     await db.query('UPDATE po_lines SET quantity_ordered=9978 WHERE id=$1',[u(51)]);
     await assert.rejects(db.query('SELECT private.assert_reservation_capacity($1)',[u(40)]), /Insufficient supplier stock/);
     assert.equal((await db.query('SELECT status FROM po_requests WHERE id=$1',[u(40)])).rows[0].status, 'CANCELLED');
+    // Synthetic versions of the two observed HOST shapes: one supplier SKU,
+    // different customer codes/items, equal quantities and no native source SKU.
+    // Equal counts do not prove shared physical stock; both views must hold it.
+    await db.exec('DELETE FROM po_lines; DELETE FROM po_requests;');
+    for (const [sku, firstCode, secondCode, qty] of [
+      ['CBK280','TBA456','TLB24',313],
+      ['HCBKAB','AP14','HAP14',3328],
+    ]) {
+      const firstItem = {...item, sku:firstCode, name:'Fixture size one'};
+      const secondItem = {id:u(6), sku:secondCode, name:'Fixture size two'};
+      const groupMappings = [
+        {...mappings[0],supplierSku:sku,internalSku:firstCode,packConversionFactor:1},
+        {...mappings[1],supplierSku:sku,internalSku:secondCode,packConversionFactor:1},
+      ];
+      await db.query('UPDATE items SET sku=$2,name=$3 WHERE id=$1',[item.id,firstCode,firstItem.name]);
+      await db.query('UPDATE items SET sku=$2,name=$3 WHERE id=$1',[u(6),secondCode,secondItem.name]);
+      await db.query('UPDATE supplier_product_map SET supplier_sku=$2,pack_conversion_factor=1 WHERE id=$1',[u(4),sku]);
+      await db.query('UPDATE supplier_product_map SET supplier_sku=$2,pack_conversion_factor=1 WHERE id=$1',[u(5),sku]);
+      const sourceRows = [
+        {...row(74,'2026-12-14T00:00:00Z',firstItem.name,firstCode,qty,2,u(2)),supplierSku:sku,sourceSupplierSku:null},
+        {...row(75,'2026-12-14T00:00:00Z',secondItem.name,secondCode,qty,3,u(3)),supplierSku:sku,sourceSupplierSku:null},
+      ];
+      const insertRows = async () => {
+        await db.exec('DELETE FROM stock_snapshots');
+        for (const snap of sourceRows) await db.query('INSERT INTO stock_snapshots VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[snap.id,snap.supplierId,snap.supplierSku,snap.sourceSupplierSku,snap.productName,snap.customerStockCodeRaw,null,snap.snapshotDate,snap.availableQty,snap.stockOnHand,snap.stockType]);
+      };
+      await db.exec('DELETE FROM po_lines; DELETE FROM po_requests;');
+      await db.query("INSERT INTO po_requests(id,status,supplier_id,concur_request_number) VALUES ($1,'CANCELLED',$3,NULL),($2,'APPROVED_PENDING_CONCUR',$3,'PR-FIXTURE')",[u(80),u(81),u(2)]);
+      await db.query("INSERT INTO po_lines VALUES ($1,$3,$5,'FIRST',$6,0,false,NULL),($2,$4,$7,'SECOND',30,0,false,NULL)",[u(82),u(83),u(80),u(81),item.id,qty,u(6)]);
+      await insertRows();
+      for (const currentItem of [firstItem,secondItem]) {
+        const client = resolveStockPool(currentItem.id,u(2),suppliers,groupMappings,sourceRows,currentItem);
+        const database = (await db.query('SELECT * FROM private.stock_pool($1,$2)',[currentItem.id,u(2)])).rows[0];
+        assert.equal(client.hasConflict,true,`${sku} missing native source: client hold`);
+        assert.equal(database.snapshot_at,null,`${sku} missing native source: database hold`);
+        assert.equal(client.itemIds.has(currentItem.id === item.id ? u(6) : item.id),false,`${sku}: don't merge unrelated holds`);
+      }
+      await assert.rejects(db.query('SELECT private.assert_reservation_capacity($1)',[u(80)]),/No verified supplier stock baseline/);
+      assert.equal((await db.query('SELECT status FROM po_requests WHERE id=$1',[u(80)])).rows[0].status,'CANCELLED');
+      // Empty or whitespace native SKUs provide no more evidence than null.
+      sourceRows[0].sourceSupplierSku = '   ';
+      sourceRows[1].sourceSupplierSku = '   ';
+      await insertRows();
+      assert.equal(resolveStockPool(item.id,u(2),suppliers,groupMappings,sourceRows,firstItem).hasConflict,true);
+      assert.equal((await db.query('SELECT snapshot_at FROM private.stock_pool($1,$2)',[item.id,u(2)])).rows[0].snapshot_at,null);
+      // A sibling mapping without a source row is unresolved, not silently excluded.
+      const sibling = sourceRows.pop();
+      await insertRows();
+      assert.equal(resolveStockPool(item.id,u(2),suppliers,groupMappings,sourceRows,firstItem).hasConflict,true);
+      assert.equal((await db.query('SELECT snapshot_at FROM private.stock_pool($1,$2)',[item.id,u(2)])).rows[0].snapshot_at,null);
+      sourceRows.push(sibling);
+      // A separate, verified native source for each customer establishes distinct pools.
+      sourceRows[0].sourceSupplierSku = `${sku}-SOURCE-A`;
+      sourceRows[1].sourceSupplierSku = `${sku}-SOURCE-B`;
+      await insertRows();
+      const firstPool = resolveStockPool(item.id,u(2),suppliers,groupMappings,sourceRows,firstItem);
+      const secondPool = resolveStockPool(u(6),u(2),suppliers,groupMappings,sourceRows,secondItem);
+      const firstSql = (await db.query('SELECT * FROM private.stock_pool($1,$2)',[item.id,u(2)])).rows[0];
+      const secondSql = (await db.query('SELECT * FROM private.stock_pool($1,$2)',[u(6),u(2)])).rows[0];
+      assert.equal(firstPool.hasConflict,false,`${sku}: first distinct offer`);
+      assert.equal(secondPool.hasConflict,false,`${sku}: second distinct offer`);
+      assert.notEqual(firstPool.key,secondPool.key);
+      assert.equal(firstPool.key,firstSql.pool_key);
+      assert.equal(secondPool.key,secondSql.pool_key);
+      assert.deepEqual([...firstPool.itemIds].sort(),[...firstSql.item_ids].sort());
+      assert.deepEqual([...secondPool.itemIds].sort(),[...secondSql.item_ids].sort());
+      assert.equal(firstPool.itemIds.has(u(6)),false);
+      assert.equal(secondPool.itemIds.has(item.id),false);
+      assert.equal(getSupplierOfferPrice(firstItem,u(2),suppliers,groupMappings,sourceRows),2);
+      assert.equal(getSupplierOfferPrice(secondItem,u(2),suppliers,groupMappings,sourceRows),3);
+      await db.query('SELECT private.assert_reservation_capacity($1)',[u(80)]);
+    }
+    // Restore the shared fixture before the NCC-specific checks below.
+    await db.query('UPDATE items SET sku=$2,name=$3 WHERE id=$1',[item.id,item.sku,item.name]);
+    await db.query("UPDATE items SET sku='BR7',name='Different catalogue name' WHERE id=$1",[u(6)]);
+    await db.query("UPDATE supplier_product_map SET supplier_sku='POOL',pack_conversion_factor=2 WHERE id IN ($1,$2)",[u(4),u(5)]);
     // NCC prefers its CUSTOM range only within the same dated customer identity.
     await db.query('UPDATE suppliers SET name=$2 WHERE id=$1',[u(2),'NCC Apparel']);
     await db.query('UPDATE suppliers SET name=$2 WHERE id=$1',[u(3),'NCC Apparel Pty Ltd']);
