@@ -1426,7 +1426,7 @@ const POCreate = () => {
                        
                        <div className="flex items-center gap-4 shrink-0">
                            <div className="text-right">
-                               <span className="block text-sm font-bold text-gray-900 dark:text-white">${item.price.toFixed(2)}</span>
+                               <span className="block text-sm font-bold text-gray-900 dark:text-white">{item.price > 0 ? `$${item.price.toFixed(2)}` : 'Price unavailable'}</span>
                                {item.priceOptionCount > 1 && (
                                    <span className="block text-[10px] font-bold text-blue-600 dark:text-blue-400">{item.priceOptionCount} price options</span>
                                )}

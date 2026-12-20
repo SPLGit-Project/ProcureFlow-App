@@ -78,15 +78,27 @@ export function getSupplierItemPriceOptions(
 ): ItemPriceOption[] {
     const current: ItemPriceOption = {
         id: 'supplier-current',
-        label: 'Current supplier price',
+        label: supplierPrice > 0 ? 'Current supplier price' : 'Supplier price unavailable',
         price: supplierPrice,
         isDefault: true,
         activeFlag: true,
     };
-    if (!item.supplierId || !supplierIds.has(item.supplierId)) return [current];
+    if (item.supplierId && !supplierIds.has(item.supplierId)) return [current];
 
+    const specs = item.specs || {};
+    const stored = Array.isArray(item.priceOptions) ? item.priceOptions
+        : Array.isArray(specs.priceOptions) ? specs.priceOptions
+        : Array.isArray(specs.price_options) ? specs.price_options as ItemPriceOption[]
+        : [];
+    const hasExplicitDefault = stored.some(option => option?.isDefault && option.activeFlag !== false);
     const extras = normalizeItemPriceOptions(item)
-        .filter(option => !option.isDefault && option.id !== current.id)
-        .map(option => ({ ...option, label: `Additional app price: ${option.label}`, isDefault: false }));
+        .filter(option => option.id !== current.id && (!option.isDefault || (stored.length > 0 && !hasExplicitDefault)))
+        .map(option => ({
+            ...option,
+            label: item.supplierId
+                ? `Additional app price: ${option.label}`
+                : `Additional app price, supplier unspecified: ${option.label}`,
+            isDefault: false,
+        }));
     return [current, ...extras];
 }

@@ -52,11 +52,6 @@ export function getSupplierOfferPrice(item: Item, supplierId: string,
   suppliers: Array<{ id: string; name: string }>, mappings: SupplierProductMap[], snapshots: SupplierStockSnapshot[]): number {
   const pool = resolveStockPool(item.id, supplierId, suppliers, mappings, snapshots, item);
   if (pool.hasConflict) return 0;
-  const itemCode = code(item.sku || item.sapItemCodeNorm);
-  const pricedSnapshot = snapshots.filter(s => pool.supplierIds.has(s.supplierId) && code(s.sourceSupplierSku || s.supplierSku) === code(pool.snapshot?.sourceSupplierSku || pool.snapshot?.supplierSku) &&
-    [s.customerStockCode, s.customerStockCodeRaw, s.customerStockCodeNorm].some(c => !!c && code(c) === itemCode))
-    .sort((a, b) => Date.parse(b.snapshotDate) - Date.parse(a.snapshotDate) || (a.id || '').localeCompare(b.id))[0] || pool.snapshot;
-  const supplierPrice = Number(pricedSnapshot?.sellPrice ?? pricedSnapshot?.unitPrice ?? 0);
-  if (Number.isFinite(supplierPrice) && supplierPrice > 0) return supplierPrice;
-  return item.supplierId && pool.supplierIds.has(item.supplierId) ? Math.max(0, Number(item.unitPrice) || 0) : 0;
+  const supplierPrice = Number(pool.snapshot?.sellPrice ?? pool.snapshot?.unitPrice ?? 0);
+  return Number.isFinite(supplierPrice) && supplierPrice > 0 ? supplierPrice : 0;
 }

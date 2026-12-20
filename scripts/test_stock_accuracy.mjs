@@ -104,6 +104,14 @@ await check('Offer price uses the selected supplier snapshot', () => assert.equa
 await check('Unknown alternate price cannot borrow the default catalogue price', () => assert.equal(getSupplierOfferPrice({ id: 'a', supplierId: 'supplier', unitPrice: 5.56 }, 'other', suppliers, maps, [snapshot]), 0));
 await check('Latest supplier price wins', () => assert.equal(getSupplierOfferPrice({ id: 'a' }, 'supplier', suppliers, maps, [snapshot, { ...snapshot, id: 'new', snapshotDate: '2026-10-06', sellPrice: 8 }]), 8));
 
+await check('An offer price comes from the exact row selected for its stock pool', () => {
+  const item = { id: 'a', sku: 'ITEM-A', name: 'Bath robe', supplierId: 'supplier' };
+  const first = { ...snapshot, id: 'a-stock-row', productName: 'Bath robe', customerStockCode: 'OTHER', sellPrice: 20.55 };
+  const other = { ...snapshot, id: 'b-other-row', productName: 'Different product', customerStockCode: 'ITEM-A', sellPrice: 2.55 };
+  assert.equal(resolveStockPool('a', 'supplier', suppliers, maps, [first, other], item).snapshot.id, 'a-stock-row');
+  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 20.55);
+});
+
 await check('Carton is taken from the selected supplier pool and unknowns remain blank', () => {
   const pool = (rows) => resolveStockPool('a', 'supplier', suppliers, maps, rows);
   assert.equal(pool([{ ...snapshot, cartonQty: 12 }]).cartonQty, 12);
