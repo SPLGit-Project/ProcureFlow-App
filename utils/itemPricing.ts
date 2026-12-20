@@ -75,10 +75,11 @@ export function getSupplierItemPriceOptions(
     item: Item,
     supplierIds: ReadonlySet<string>,
     supplierPrice: number,
+    priceKnown = supplierPrice > 0,
 ): ItemPriceOption[] {
     const current: ItemPriceOption = {
         id: 'supplier-current',
-        label: supplierPrice > 0 ? 'Current supplier price' : 'Supplier price unavailable',
+        label: priceKnown ? 'Current supplier price' : 'Supplier price unavailable',
         price: supplierPrice,
         isDefault: true,
         activeFlag: true,
