@@ -14,6 +14,7 @@ import { generateItemCode } from '../utils/itemNameGenerator';
 import { buildCatalogueWorkbook } from '../utils/itemCatalogueExport.ts';
 import { groupCatalogueItems, type CatalogueSupplierLink } from '../utils/itemCatalogueSupplierGroups.ts';
 import { dateForLastOrdered, formatLastOrdered, matchesLastOrdered, compareLastOrdered, type LastOrderedFilter } from '../utils/catalogueLastOrdered.ts';
+import { catalogueHistoryScope, scopedCatalogueHistory, type CatalogueHistory } from '../utils/catalogueHistoryScope.ts';
 import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
@@ -437,21 +438,26 @@ export default function ItemCatalogue() {
   const [lastOrderedTo, setLastOrderedTo] = useState('');
   const [lastOrderedSort, setLastOrderedSort] = useState<'none' | 'asc' | 'desc'>('none');
   const [lastOrderedRetry, setLastOrderedRetry] = useState(0);
-  const [lastOrdered, setLastOrdered] = useState<{ status: 'loading' | 'ready' | 'error'; dates: Record<string, string> }>({ status: 'loading', dates: {} });
+  const [lastOrderedState, setLastOrdered] = useState<CatalogueHistory>({ key: '', status: 'loading', dates: {} });
   const activeSiteKey = [...activeSiteIds].sort().join(',');
+  const historyScopeKey = catalogueHistoryScope(currentUser?.id, authSessionId, activeSiteIds);
+  const currentHistoryScope = useRef(historyScopeKey);
+  currentHistoryScope.current = historyScopeKey;
+  const lastOrdered = useMemo(() => scopedCatalogueHistory(lastOrderedState, historyScopeKey), [lastOrderedState, historyScopeKey]);
+  const historyDependent = lastOrderedFilter !== 'all' || !!lastOrderedFrom || !!lastOrderedTo || lastOrderedSort !== 'none';
   useEffect(() => {
     const controller = new AbortController();
-    setLastOrdered({ status: 'loading', dates: {} });
+    setLastOrdered({ key: historyScopeKey, status: 'loading', dates: {} });
     if (!currentUser || !activeSiteKey) {
-      setLastOrdered({ status: 'error', dates: {} });
+      setLastOrdered({ key: historyScopeKey, status: 'error', dates: {} });
       return () => controller.abort();
     }
     db.getCatalogueLastOrdered(activeSiteKey.split(','), controller.signal).then(
-      dates => { if (!controller.signal.aborted) setLastOrdered({ status: 'ready', dates }); },
-      () => { if (!controller.signal.aborted) setLastOrdered({ status: 'error', dates: {} }); },
+      dates => { if (!controller.signal.aborted && currentHistoryScope.current === historyScopeKey) setLastOrdered({ key: historyScopeKey, status: 'ready', dates }); },
+      () => { if (!controller.signal.aborted && currentHistoryScope.current === historyScopeKey) setLastOrdered({ key: historyScopeKey, status: 'error', dates: {} }); },
     );
     return () => controller.abort();
-  }, [currentUser?.id, authSessionId, activeSiteKey, lastOrderedRetry]);
+  }, [historyScopeKey, lastOrderedRetry]);
   const [showFilters, setShowFilters] = useState(false);
 
   const disclosureSession = JSON.stringify([currentUser?.id, authSessionId]);
@@ -469,7 +475,7 @@ export default function ItemCatalogue() {
       exportRequest.current?.abort();
       exportRequest.current = null;
     };
-  }, [disclosureSession]);
+  }, [historyScopeKey]);
 
   const updateSearch = (next: string) => {
     setSearch(next);
@@ -622,6 +628,7 @@ export default function ItemCatalogue() {
   // ── Filtered rows ─────────────────────────────────────────────────────────
 
   const filtered = useMemo(() => {
+    if (historyDependent && lastOrdered.status !== 'ready') return [];
     return baseSet.filter(item => {
       if (lastOrdered.status === 'ready' && !matchesLastOrdered(lastOrdered.dates[item.id], lastOrderedFilter, lastOrderedFrom, lastOrderedTo)) return false;
       if (activeTab === 'workflow' && !workflowItemIds.has(item.id)) return false;
@@ -659,7 +666,7 @@ export default function ItemCatalogue() {
       return true;
     }).sort((a, b) => lastOrderedSort === 'none' ? 0 : compareLastOrdered(lastOrdered.dates[a.id], lastOrdered.dates[b.id], lastOrderedSort));
   }, [
-    lastOrdered, lastOrderedFilter, lastOrderedFrom, lastOrderedTo, lastOrderedSort,
+    lastOrdered, historyDependent, lastOrderedFilter, lastOrderedFrom, lastOrderedTo, lastOrderedSort,
     baseSet, workflowItemIds, activeTab, search,
     filterPool, filterCatalog, filterCategory, filterMaterial, filterColour,
     filterRfid, filterMinPrice, filterMaxPrice, filterMinGsm, filterMaxGsm,
@@ -710,15 +717,17 @@ export default function ItemCatalogue() {
   const handleExport = async () => {
     if (exportRequest.current || isLoading || isLoadingData || lastOrdered.status !== 'ready') return;
     const controller = new AbortController();
+    const exportScopeKey = historyScopeKey;
+    const isCurrent = () => !controller.signal.aborted && currentHistoryScope.current === exportScopeKey;
     exportRequest.current = controller;
     setIsExporting(true);
 
     try {
       const links = filtered.length ? await loadConfirmedSupplierLinks(controller.signal) : [];
-      if (controller.signal.aborted) return;
+      if (!isCurrent()) return;
       // The app's initial catalogue load can fall back to an empty supplier directory.
       const supplierDirectory = filtered.length && !suppliers.length ? await db.getSuppliers() : suppliers;
-      if (controller.signal.aborted) return;
+      if (!isCurrent()) return;
 
       const data = filtered.map(item => {
         const fields: Record<string, unknown> = {};
@@ -735,10 +744,11 @@ export default function ItemCatalogue() {
       });
       const columns = [...EXPORT_COLUMNS.map(col => col.label), 'Proposed MD Code', 'Source', 'Last Ordered'];
       const workbook = buildCatalogueWorkbook(data, columns, links, getCanonicalSupplierMap(supplierDirectory));
+      if (!isCurrent()) return;
       XLSX.writeFile(workbook, `Item_Catalogue_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
       success('Catalogue exported successfully');
     } catch {
-      if (!controller.signal.aborted) showError('Could not export the catalogue with supplier details. Try again.');
+      if (isCurrent()) showError('Could not export the catalogue with supplier details. Try again.');
     } finally {
       if (exportRequest.current === controller) {
         exportRequest.current = null;
@@ -1262,8 +1272,13 @@ export default function ItemCatalogue() {
         ) : filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-24 text-gray-400">
             <BookOpen size={48} className="mb-4 opacity-20" />
-            <p className="font-bold text-sm tracking-tight">No items match your filters.</p>
-            {hasSubFilters && (
+            <p className="font-bold text-sm tracking-tight">{historyDependent && lastOrdered.status !== 'ready' ? (lastOrdered.status === 'loading' ? 'Loading Last Ordered for the selected sites…' : 'Last Ordered is unavailable; filtered results cannot be shown.') : 'No items match your filters.'}</p>
+            {historyDependent && lastOrdered.status !== 'ready' && (
+              <button type="button" onClick={() => { setLastOrderedFilter('all'); setLastOrderedFrom(''); setLastOrderedTo(''); setLastOrderedSort('none'); }} className="mt-2 text-xs underline hover:opacity-100">
+                Show items without Last Ordered filters or sorting
+              </button>
+            )}
+            {hasSubFilters && !(historyDependent && lastOrdered.status !== 'ready') && (
               <button onClick={clearSubFilters} className="mt-2 text-xs underline opacity-60 hover:opacity-100">
                 Clear filters
               </button>
