@@ -425,6 +425,8 @@ export default function ItemCatalogue() {
     authSessionId,
     activeSiteIds,
     isLoadingData,
+    mappingRefreshError,
+    retryMappingRefresh,
   } = useApp();
   const { toasts, dismissToast, success, error: showError } = useToast();
 
@@ -724,7 +726,7 @@ export default function ItemCatalogue() {
   }, [items, resolvedSupplierGroups, supplierLinks, suppliers, stockSnapshots]);
   const cartonsByItemId = useMemo(() => {
     const result = new Map<string, CatalogueCarton[]>();
-    if (!resolvedSupplierGroups || supplierLinks.status !== 'ready' || !stockSnapshots.length) return result;
+    if (mappingRefreshError || !resolvedSupplierGroups || supplierLinks.status !== 'ready' || !stockSnapshots.length) return result;
     const lookupPool = catalogueStockPoolLookup(items, supplierLinks.links, suppliers, stockSnapshots);
     for (const group of resolvedSupplierGroups.groups) {
       const supplierId = getCatalogueGroupSupplierId(group.id);
@@ -739,7 +741,7 @@ export default function ItemCatalogue() {
       }
     }
     return result;
-  }, [items, resolvedSupplierGroups, stockSnapshots, supplierLinks, suppliers]);
+  }, [items, resolvedSupplierGroups, stockSnapshots, supplierLinks, suppliers, mappingRefreshError]);
   const catalogueSections = supplierGroups?.groups ?? [{ id: 'flat', name: null, items: filtered }];
   const visibleItemCount = supplierGroups?.uniqueItemCount ?? filtered.length;
 
@@ -778,7 +780,7 @@ export default function ItemCatalogue() {
   // ── Export ────────────────────────────────────────────────────────────────
 
   const handleExport = async () => {
-    if (exportRequest.current || isLoading || isLoadingData || lastOrdered.status !== 'ready') return;
+    if (exportRequest.current || isLoading || isLoadingData || mappingRefreshError || lastOrdered.status !== 'ready') return;
     const controller = new AbortController();
     const exportScopeKey = historyScopeKey;
     const isCurrent = () => !controller.signal.aborted && currentHistoryScope.current === exportScopeKey;
@@ -977,7 +979,7 @@ export default function ItemCatalogue() {
 
           <button
             onClick={handleExport}
-            disabled={isExporting || isLoading || isLoadingData || lastOrdered.status !== 'ready'}
+            disabled={isExporting || isLoading || isLoadingData || !!mappingRefreshError || lastOrdered.status !== 'ready'}
             aria-busy={isExporting}
             className="flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest text-gray-500 bg-white dark:bg-nocturne border border-gray-100 dark:border-gray-800 rounded-xl hover:bg-gray-50 dark:hover:bg-white/5 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
           >
@@ -1320,6 +1322,9 @@ export default function ItemCatalogue() {
             ))}
           </div>
           <p className="basis-full text-xs text-gray-500">Last Ordered uses completed receipts for requests you can view in the selected sites.</p>
+          {mappingRefreshError && <div role="alert" className="basis-full text-xs text-amber-700">
+            {mappingRefreshError} <button type="button" className="underline font-semibold" onClick={() => void retryMappingRefresh()}>Retry refresh</button>
+          </div>}
           {lastOrdered.status === 'error' && <div role="alert" className="basis-full text-xs text-red-600">
             Last Ordered is unavailable for the selected sites.
             <button type="button" onClick={() => setLastOrderedRetry(value => value + 1)} className="ml-2 underline font-semibold">Retry</button>

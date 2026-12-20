@@ -23,6 +23,8 @@ const snapshots = [
   {id:'snap-host',supplier_id:'host-supplier',supplier_sku:'HOST-SAME',source_supplier_sku:'HOST-NATIVE-A',product_name:'HOST Fixture One',customer_stock_code_raw:'HOST-A',snapshot_date:'2026-12-18T00:00:00Z',available_qty:100,stock_on_hand:100,sell_price:5,carton_qty:24},
 ];
 let autoMapStarted = false;
+let failMappingReads = false;
+let failAvailabilityWrites = false;
 const allocations = [{supplierId:'ncc-supplier',status:'APPROVED_PENDING_CONCUR',concurRequestNumber:'PR-FIXTURE',lines:[{itemId:'ncc-item-b',quantityOrdered:30,quantityReceived:0}]}];
 const writes = [];
 const headers = {'Access-Control-Allow-Origin':app,'Access-Control-Allow-Headers':'authorization, apikey, content-type, prefer, x-client-info, accept-profile, range, range-unit','Access-Control-Allow-Methods':'GET, OPTIONS, POST, HEAD'};
@@ -47,7 +49,13 @@ try {
     if (url.pathname==='/rest/v1/rpc/get_catalogue_last_ordered') return route.fulfill({headers,json:{}});
     if (url.pathname==='/rest/v1/rpc/expire_stale_reservations') return route.fulfill({headers,json:{cancelled_count:0,cancelled_items:[]}});
     if (!['GET','HEAD'].includes(req.method())) {
-      writes.push({path:url.pathname,body:req.postDataJSON()});
+      writes.push({path:url.pathname,method:req.method(),body:req.postDataJSON()});
+      if (url.pathname==='/rest/v1/supplier_product_map' && req.method()==='DELETE') {
+        const id=url.searchParams.get('id')?.replace(/^eq\./,'');
+        const index=rawMappings.findIndex(m=>m.id===id);
+        if (index>=0) rawMappings.splice(index,1);
+      }
+      if (url.pathname==='/rest/v1/product_availability' && failAvailabilityWrites) return route.fulfill({headers,status:500,json:{message:'synthetic recalculation failure'}});
       if (['/rest/v1/product_availability','/rest/v1/system_audit_logs','/rest/v1/users','/rest/v1/supplier_product_map'].includes(url.pathname)) return route.fulfill({headers,status:201,json:[]});
       return route.fulfill({headers,status:403,json:{message:'Fixture blocks write'}});
     }
@@ -61,6 +69,7 @@ try {
       data = snapshots.map(row => row.id==='snap-ncc' && !autoMapStarted ? {...row,available_qty:60,stock_on_hand:60} : row);
     }
     if (table==='supplier_product_map') {
+      if (failMappingReads) return route.fulfill({headers,status:500,json:{message:'synthetic refresh failure'}});
       if (select==='product_id,supplier_sku') data=[]; // no simulated item writes
       else if (url.searchParams.has('id')) data=[];
       else data=rawMappings;
@@ -81,10 +90,58 @@ try {
   const availability=writes.filter(w=>w.path==='/rest/v1/product_availability').at(-1)?.body;
   assert.ok(availability?.some(a=>a.product_id==='ncc-item-a' && a.available_order_qty===70));
   await page.getByRole('button',{name:'Save mapping'}).click();
-  await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('updated');
+  await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('applied');
   const afterSave=JSON.parse(await output.textContent());
   assert.ok(afterSave.mappings.some(m=>m.id==='map-03'));
   assert.ok(afterSave.mappings.some(m=>m.id==='map-04'));
+  // Both mutations succeed at the simulated server, then their readback fails.
+  // The result must state the write was applied; stock must remain unavailable.
+  failMappingReads = true;
+  await page.getByRole('button',{name:'Save mapping'}).click();
+  await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('applied_refresh_failed');
+  let failed=JSON.parse(await output.textContent());
+  assert.match(failed.mappingRefreshError,/Mapping was saved/);
+  assert.equal(failed.isStockReady,false);
+  assert.equal(failed.effective,0);
+  assert.equal(failed.mappings.length,0);
+  assert.equal(failed.availabilityCount,0);
+  await page.getByRole('button',{name:'Toggle catalogue'}).click();
+  await expect(page.getByRole('alert').filter({hasText:'Mapping was saved'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Export',exact:true})).toBeDisabled();
+  await page.getByRole('button',{name:'Toggle catalogue'}).click();
+  failMappingReads = false;
+  await page.getByRole('button',{name:'Retry refresh'}).click();
+  await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('recovered');
+  assert.equal(JSON.parse(await output.textContent()).effective,70);
+  failMappingReads = true;
+  await page.getByRole('button',{name:'Delete mapping'}).click();
+  await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('applied_refresh_failed');
+  failed=JSON.parse(await output.textContent());
+  assert.match(failed.mappingRefreshError,/Mapping was deleted/);
+  assert.equal(failed.isStockReady,false);
+  assert.equal(failed.effective,0);
+  assert.equal(failed.mappings.length,0);
+  assert.equal(failed.availabilityCount,0);
+  failMappingReads = false;
+  await page.getByRole('button',{name:'Retry refresh'}).click();
+  await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('recovered');
+
+  assert.equal(JSON.parse(await output.textContent()).mappings.some(m=>m.id==='map-02'),false);
+  assert.equal(writes.filter(w=>w.path==='/rest/v1/supplier_product_map' && w.method==='DELETE').length,1);
+
+  failAvailabilityWrites = true;
+  await page.getByRole('button',{name:'Save mapping'}).click();
+  await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('applied_refresh_failed');
+  failed=JSON.parse(await output.textContent());
+  assert.match(failed.mappingRefreshError,/Mapping was saved/);
+  assert.equal(failed.isStockReady,false);
+  assert.equal(failed.effective,0);
+  assert.equal(failed.mappings.length,0);
+  assert.equal(failed.availabilityCount,0);
+  failAvailabilityWrites = false;
+  await page.getByRole('button',{name:'Retry refresh'}).click();
+  await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('recovered');
+
 
   await page.goto(`${app}/item-catalogue`);
   await page.getByPlaceholder(/Search name, code, price/).fill('HOST Fixture One');
@@ -103,5 +160,5 @@ try {
   assert.equal(rows[0]['Unit Price'],undefined);
   assert.deepEqual(errors,[]);
   assert.ok(writes.every(w=>['/rest/v1/product_availability','/rest/v1/system_audit_logs','/rest/v1/users','/rest/v1/supplier_product_map'].includes(w.path)));
-  console.log('PASS real AppContext auto-map refresh uses fresh NCC stock, retains sibling hold and same-SKU mappings; actual filtered catalogue and XLSX hold missing HOST sibling source; fixture traffic only');
+  console.log('PASS real AppContext auto-map refresh uses fresh NCC stock, retains sibling hold and same-SKU mappings; actual filtered catalogue and XLSX hold missing HOST sibling source; save/delete read-failure and recovery; fixture traffic only');
 } finally { await browser.close(); }
