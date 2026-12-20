@@ -1,4 +1,4 @@
-import { Item, ItemPriceOption } from '../types';
+import type { Item, ItemPriceOption } from '../types.ts';
 
 const toSafeNumber = (value: unknown, fallback = 0): number => {
     const parsed = Number(value);
@@ -67,3 +67,26 @@ export const buildItemSpecsWithPriceOptions = (item: Partial<Item>): Item['specs
     return nextSpecs as Item['specs'];
 };
 
+
+// Item price options are stored against the catalogue item, not each supplier.
+// Keep extra options with the item's default supplier until they have an
+// explicit supplier identity. The current supplier offer is always the default.
+export function getSupplierItemPriceOptions(
+    item: Item,
+    supplierIds: ReadonlySet<string>,
+    supplierPrice: number,
+): ItemPriceOption[] {
+    const current: ItemPriceOption = {
+        id: 'supplier-current',
+        label: 'Current supplier price',
+        price: supplierPrice,
+        isDefault: true,
+        activeFlag: true,
+    };
+    if (!item.supplierId || !supplierIds.has(item.supplierId)) return [current];
+
+    const extras = normalizeItemPriceOptions(item)
+        .filter(option => !option.isDefault && option.id !== current.id)
+        .map(option => ({ ...option, label: `Additional app price: ${option.label}`, isDefault: false }));
+    return [current, ...extras];
+}

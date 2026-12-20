@@ -4,7 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { useApp } from '../context/AppContext.tsx';
 import { Item, ItemPriceOption, POLineItem, PORequest, SpendCategory } from '../types.ts';
 import { clearDraft, readDraft, useDraftPersistence } from '../utils/draftStorage.ts';
-import { getSupplierOfferPrice } from '../utils/stockOffers.ts';
+import { getSupplierOfferPrice, resolveStockPool } from '../utils/stockOffers.ts';
 import { getSupplierScopedDraft } from '../utils/supplierDraft.ts';
 import { canonicalSupplierName, dedupeSuppliersForDisplay, isDefaultSupplier, findDefaultSupplier } from '../utils/suppliers.ts';
 import {
@@ -38,7 +38,7 @@ import PageHeader from './PageHeader';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import CustomerCategorySelector from './CustomerCategorySelector.tsx';
 import CustomerCategoryBadge from './CustomerCategoryBadge.tsx';
-import { getDefaultItemPriceOption, normalizeItemPriceOptions } from '../utils/itemPricing.ts';
+import { getSupplierItemPriceOptions, normalizeItemPriceOptions } from '../utils/itemPricing.ts';
 import { useSubmitGuard } from '../utils/useSubmitGuard.ts';
 import { calculateLinePricing, calculatePOTotals, formatCurrency } from '../utils/taxCalculations.ts';
 
@@ -377,21 +377,14 @@ const POCreate = () => {
     const mappedItems = effectiveItems.map(internalItem => {
         let supplierSku = 'N/A';
         let supplierCode = 'N/A';
-        const priceOptions = normalizeItemPriceOptions(internalItem);
-        const defaultPriceOption = getDefaultItemPriceOption({ ...internalItem, priceOptions });
-        const cleanMasterUnitPrice = (internalItem.unitPrice && internalItem.unitPrice > 0 && internalItem.unitPrice < 500) ? internalItem.unitPrice : 0;
         let estimatedPrice = selectedSupplierId ? getSupplierOfferPrice(internalItem, selectedSupplierId, suppliers, mappings || [], stockSnapshots || []) : 0;
         let effectiveStock = 0;
         let isMapped = false;
 
         if (selectedSupplierId && mappings) {
-             const targetSupplier = suppliers.find(s => s.id === selectedSupplierId);
-             const targetCanonical = targetSupplier ? canonicalSupplierName(targetSupplier.name) : '';
-             const equivalentSupplierIds = targetCanonical
-                 ? suppliers.filter(s => canonicalSupplierName(s.name) === targetCanonical).map(s => s.id)
-                 : [selectedSupplierId];
-
-             const mapping = mappings.find(m => equivalentSupplierIds.includes(m.supplierId) && m.productId === internalItem.id && m.mappingStatus === 'CONFIRMED');
+             const { mapping } = resolveStockPool(
+                 internalItem.id, selectedSupplierId, suppliers, mappings, stockSnapshots || [], internalItem
+             );
              
              if (mapping) {
                  isMapped = true;
@@ -403,10 +396,17 @@ const POCreate = () => {
              }
         }
 
+        const selectedSupplier = suppliers.find(s => s.id === selectedSupplierId);
+        const canonical = selectedSupplier ? canonicalSupplierName(selectedSupplier.name) : '';
+        const supplierIds = new Set(
+            canonical ? suppliers.filter(s => canonicalSupplierName(s.name) === canonical).map(s => s.id) : [selectedSupplierId]
+        );
+        const priceOptions = getSupplierItemPriceOptions(internalItem, supplierIds, estimatedPrice);
+
         return {
             ...internalItem,
-            priceOptions: [{ id: 'supplier-current', label: 'Current Supplier', price: estimatedPrice, isDefault: true, activeFlag: true }],
-            priceOptionCount: 1,
+            priceOptions,
+            priceOptionCount: priceOptions.length,
             supplierSku,
             supplierCode, 
             price: estimatedPrice,
