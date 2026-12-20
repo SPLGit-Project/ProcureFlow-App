@@ -9,6 +9,7 @@ on:
       - "supabase/migrations/**"
       - "supabase/migration-history.json"
       - "scripts/verify_supabase_migrations.mjs"
+      - "scripts/check_source_migration_plan.mjs"
       - "tests/deployment/**"
       - ".github/workflows/deploy-supabase.yml"
   workflow_dispatch:
@@ -50,7 +51,7 @@ jobs:
             git fetch --no-tags origin "$BEFORE_SHA"
           fi
 
-          changed_paths="$(git diff --name-only "$BEFORE_SHA" HEAD -- supabase/ scripts/verify_supabase_migrations.mjs tests/deployment/ .github/workflows/deploy-supabase.yml)"
+          changed_paths="$(git diff --name-only "$BEFORE_SHA" HEAD -- supabase/ scripts/verify_supabase_migrations.mjs scripts/check_source_migration_plan.mjs tests/deployment/ .github/workflows/deploy-supabase.yml)"
           email_change=false
           email_only=true
           while IFS= read -r path; do
@@ -82,7 +83,7 @@ jobs:
               supabase/functions/download-supplier-source-report/*) source_change=true; source_base_changed=true ;;
               supabase/functions/review-supplier-source-report/*) source_change=true; source_review_changed=true ;;
               supabase/migrations/20261218024200_supplier_source_reports.sql|supabase/migrations/20261218030000_atomic_supplier_source_review.sql) source_change=true ;;
-              .github/workflows/deploy-supabase.yml) ;;
+              .github/workflows/deploy-supabase.yml|scripts/check_source_migration_plan.mjs|tests/deployment/source-migration-guard.test.mjs) ;;
               *) source_only=false ;;
             esac
           done <<< "$changed_paths"
@@ -125,7 +126,7 @@ jobs:
 
       - name: Verify migration history contract
         run: |
-          node --test tests/deployment/supabase-migrations.test.mjs
+          node --test tests/deployment/supabase-migrations.test.mjs tests/deployment/source-migration-guard.test.mjs
           node scripts/verify_supabase_migrations.mjs
 
       - name: Install Supabase CLI
@@ -141,8 +142,17 @@ jobs:
 
       # Never repair remote history or replay archived SQL during deployment.
       - name: Preview pending migrations
-        if: steps.scope.outputs.requester_email_only != 'true'
+        if: steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
         run: supabase db push --linked --dry-run --skip-vault
+
+      - name: Guard source-only migration plan
+        if: steps.scope.outputs.source_reports_only == 'true'
+        run: |
+          plan=$(mktemp)
+          diagnostics=$(mktemp)
+          trap 'rm -f "$plan" "$diagnostics"' EXIT
+          supabase db push --linked --dry-run --skip-vault --output-format json > "$plan" 2> "$diagnostics" || { echo 'Source migration preview failed'; exit 1; }
+          node scripts/check_source_migration_plan.mjs "$plan" "$diagnostics"
 
       - name: Apply pending migrations
         if: inputs.plan_only != true && steps.scope.outputs.requester_email_only != 'true'
