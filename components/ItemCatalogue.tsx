@@ -13,15 +13,15 @@ import PageHeader from './PageHeader';
 import { generateItemCode } from '../utils/itemNameGenerator';
 import { buildCatalogueWorkbook } from '../utils/itemCatalogueExport.ts';
 import { dateForLastOrdered, formatLastOrdered, matchesLastOrdered, compareLastOrdered, type LastOrderedFilter } from '../utils/catalogueLastOrdered.ts';
-import { getCatalogueGroupSupplierId, groupCatalogueItems, type CatalogueSupplierLink } from '../utils/itemCatalogueSupplierGroups.ts';
+import { getCatalogueGroupSupplierId, groupCatalogueItems } from '../utils/itemCatalogueSupplierGroups.ts';
 import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
-import { resolveStockPool } from '../utils/stockOffers.ts';
 import { getKnownPoolPrice } from '../utils/supplierOfferPrice.ts';
+import { catalogueStockPoolLookup, type CatalogueSupplierMapping } from '../utils/catalogueStockPools.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { ToastContainer, useToast } from './ToastNotification';
-import type { Item, ItemPriceOption, Supplier, SupplierProductMap, SupplierStockSnapshot } from '../types.ts';
+import type { Item, ItemPriceOption } from '../types.ts';
 
 // ── Raw DB row type (snake_case from Supabase) ────────────────────────────────
 
@@ -312,17 +312,6 @@ function doesItemMatchSearch(item: ItemRow, rawQuery: string): boolean {
 }
 
 type TabType = 'all' | 'workflow' | 'legacy';
-type CatalogueSupplierMapping = CatalogueSupplierLink & {
-  id: string;
-  supplier_sku: string;
-  supplier_customer_stock_code?: string;
-  match_priority: number;
-  pack_conversion_factor: number;
-  mapping_method: SupplierProductMap['mappingMethod'];
-  confidence_score: number;
-  updated_at: string;
-  manual_override?: boolean;
-};
 type SupplierLinks = { status: 'loading' | 'error' } | { status: 'ready'; links: CatalogueSupplierMapping[] };
 
 async function loadConfirmedSupplierLinks(signal: AbortSignal): Promise<CatalogueSupplierMapping[]> {
@@ -343,42 +332,6 @@ async function loadConfirmedSupplierLinks(signal: AbortSignal): Promise<Catalogu
     lastId = data[data.length - 1].id;
   }
   return links;
-}
-
-function catalogueStockPoolLookup(
-  items: ItemRow[], links: CatalogueSupplierMapping[], suppliers: Supplier[], snapshots: SupplierStockSnapshot[],
-) {
-  const itemsById = new Map(items.map(item => [item.id, item]));
-  const mappingsByItem = new Map<string, SupplierProductMap[]>();
-  for (const link of links) {
-    if (!link.product_id || !link.supplier_id || !link.supplier_sku) continue;
-    const item = itemsById.get(link.product_id);
-    if (!item) continue;
-    const mappings = mappingsByItem.get(item.id) ?? [];
-    mappings.push({
-      id: link.id,
-      productId: item.id,
-      supplierId: link.supplier_id,
-      supplierSku: link.supplier_sku,
-      supplierCustomerStockCode: link.supplier_customer_stock_code,
-      internalSku: item.sku,
-      productName: item.name,
-      matchPriority: link.match_priority,
-      packConversionFactor: link.pack_conversion_factor,
-      mappingStatus: 'CONFIRMED',
-      mappingMethod: link.mapping_method,
-      confidenceScore: link.confidence_score,
-      updatedAt: link.updated_at,
-      manualOverride: link.manual_override,
-    });
-    mappingsByItem.set(item.id, mappings);
-  }
-  return (itemId: string, supplierId: string) => {
-    const item = itemsById.get(itemId);
-    const mappings = mappingsByItem.get(itemId);
-    if (!item || !mappings?.length || !snapshots.length) return null;
-    return { item, mappings, pool: resolveStockPool(itemId, supplierId, suppliers, mappings, snapshots, item) };
-  };
 }
 
 type CatalogueCarton = { groupId: string; supplier: string; size: number | null };
@@ -749,7 +702,7 @@ export default function ItemCatalogue() {
   const supplierPrices = useMemo(() => {
     const prices = new Map<string, number | null>();
     if (!resolvedSupplierGroups || supplierLinks.status !== 'ready') return prices;
-    const lookup = catalogueStockPoolLookup(filtered, supplierLinks.links, suppliers, stockSnapshots);
+    const lookup = catalogueStockPoolLookup(items, supplierLinks.links, suppliers, stockSnapshots);
     for (const group of resolvedSupplierGroups.groups) {
       const supplierId = getCatalogueGroupSupplierId(group.id);
       for (const item of group.items) {
@@ -761,11 +714,11 @@ export default function ItemCatalogue() {
       }
     }
     return prices;
-  }, [filtered, resolvedSupplierGroups, supplierLinks, suppliers, stockSnapshots]);
+  }, [items, resolvedSupplierGroups, supplierLinks, suppliers, stockSnapshots]);
   const cartonsByItemId = useMemo(() => {
     const result = new Map<string, CatalogueCarton[]>();
     if (!resolvedSupplierGroups || supplierLinks.status !== 'ready' || !stockSnapshots.length) return result;
-    const lookupPool = catalogueStockPoolLookup(filtered, supplierLinks.links, suppliers, stockSnapshots);
+    const lookupPool = catalogueStockPoolLookup(items, supplierLinks.links, suppliers, stockSnapshots);
     for (const group of resolvedSupplierGroups.groups) {
       const supplierId = getCatalogueGroupSupplierId(group.id);
       for (const item of group.items) {
@@ -779,7 +732,7 @@ export default function ItemCatalogue() {
       }
     }
     return result;
-  }, [filtered, resolvedSupplierGroups, stockSnapshots, supplierLinks, suppliers]);
+  }, [items, resolvedSupplierGroups, stockSnapshots, supplierLinks, suppliers]);
   const catalogueSections = supplierGroups?.groups ?? [{ id: 'flat', name: null, items: filtered }];
   const visibleItemCount = supplierGroups?.uniqueItemCount ?? filtered.length;
 
@@ -846,7 +799,7 @@ export default function ItemCatalogue() {
         return { id: item.id, supplier_id: item.supplier_id, fields };
       });
       const columns = [...EXPORT_COLUMNS.map(col => col.label), 'Proposed MD Code', 'Source', 'Last Ordered'];
-      const lookupPool = catalogueStockPoolLookup(filtered, links, supplierDirectory, snapshots);
+      const lookupPool = catalogueStockPoolLookup(items, links, supplierDirectory, snapshots);
       const workbook = buildCatalogueWorkbook(data, columns, links, getCanonicalSupplierMap(supplierDirectory), (itemId, supplierId) => {
         const stock = lookupPool(itemId, supplierId);
         if (!stock?.pool.mapping || !stock.pool.snapshot) return null;

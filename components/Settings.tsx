@@ -1392,7 +1392,7 @@ const Settings = () => {
 
       await importStockSnapshot(supplier.id, importDateValue, fullSnapshots);
       const mappingResults = await runAutoMapping(supplier.id);
-      await refreshAvailability();
+      // Auto-mapping already recalculates against its freshly read mappings and items.
       await reloadData();
 
       if (options?.showStats !== false) {

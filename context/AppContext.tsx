@@ -10,6 +10,7 @@ import { siteApprovalIntegrationService } from '../services/siteApprovalIntegrat
 import { siteApprovalWorkflowService, SiteApprovalWorkflow } from '../services/siteApprovalWorkflowService.ts';
 import { canonicalSupplierName, mergeSupplierRecords, normalizeSupplierContacts } from '../utils/suppliers.ts';
 import { calculateItemRunningStock, StockBreakdown } from '../utils/reservationUtils.ts';
+import { enrichSupplierMappings } from '../utils/supplierMappingIdentity.ts';
 import {
     getSessionActivityStorageKey,
     SESSION_ACTIVITY_WRITE_THROTTLE_MS,
@@ -565,7 +566,8 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
   const [emailIngestionQueue, setEmailIngestionQueue] = useState<EmailIngestionQueueItem[]>([]);
   
   // New State
-  const [mappings, setMappings] = useState<SupplierProductMap[]>([]);
+  const [rawMappings, setMappings] = useState<SupplierProductMap[]>([]);
+  const mappings = React.useMemo(() => enrichSupplierMappings(rawMappings, items), [rawMappings, items]);
   const [availability, setAvailability] = useState<ProductAvailability[]>([]);
   const [attributeOptions, setAttributeOptions] = useState<AttributeOption[]>([]);
 
@@ -1020,7 +1022,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
                 setIsStockReady(fetchedStockPos !== null);
                 setWorkflowSteps(fetchedSteps);
                 setNotificationRules(fetchedNotifs);
-                setMappings(fetchedMappings.map(m => { const item = fetchedItems.find(i => i.id === m.productId); return { ...m, internalSku: item?.sku, productName: item?.name }; }));
+                setMappings(fetchedMappings);
                 setAvailability(fetchedAvailability);
                 setTeamsWebhookUrl(fetchedTeamsUrl);
                 setInboundEmailAddress(fetchedInboundEmail);
@@ -3204,7 +3206,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
           setStockSnapshots(refreshedSnapshots);
           setItems(refreshedItems);
           // 3. Update availability
-          await refreshAvailability(refreshedSnapshots);
+          await refreshAvailability(refreshedSnapshots, undefined, refreshedItems);
           logAction('STOCK_SNAPSHOT_IMPORTED', { supplierId, date, count: snapshots.length });
       } catch (error) {
           console.error('Failed to import stock:', error);
@@ -3270,15 +3272,16 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
       }
   };
 
-  const refreshAvailability = async (snapshotsOverride?: SupplierStockSnapshot[], mappingsOverride?: SupplierProductMap[]) => {
+  const refreshAvailability = async (snapshotsOverride?: SupplierStockSnapshot[], mappingsOverride?: SupplierProductMap[], itemsOverride?: Item[]) => {
     try {
-        const maps = mappingsOverride || mappings;
+        const effectiveItems = itemsOverride || items;
+        const maps = enrichSupplierMappings(mappingsOverride || mappings, effectiveItems);
         const confirmed = maps.filter(m => m.mappingStatus === 'CONFIRMED');
         const snaps = snapshotsOverride || stockSnapshots;
         
         const newAvailabilityMap = new Map<string, ProductAvailability>();
         confirmed.forEach(map => {
-            const item = items.find(i => i.id === map.productId);
+            const item = effectiveItems.find(i => i.id === map.productId);
             if (item) {
                 const breakdown = calculateItemRunningStock(
                     item.id,
@@ -3356,15 +3359,16 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
       ]);
       setItems(freshItems);
       setMappings(freshMappings);
-      await refreshAvailability();
+      await refreshAvailability(undefined, freshMappings, freshItems);
       logAction('AUTO_MAPPING_RUN', { supplierId, result });
       return result;
   };
 
   const deleteMapping = async (id: string) => {
       await db.deleteMapping(id);
-      setMappings(prev => prev.filter(m => m.id !== id));
-      await refreshAvailability();
+      const remaining = await db.getMappings();
+      setMappings(remaining);
+      await refreshAvailability(undefined, remaining);
       logAction('MAPPING_DELETED', { mappingId: id });
   };
 
@@ -3416,20 +3420,21 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
        for (const sup of suppliers) {
            await db.runAutoMapping(sup.id);
        }
-       await refreshAvailability();
+       const [freshItems, freshMappings] = await Promise.all([db.getItems(), db.getMappings()]);
+       setItems(freshItems);
+       setMappings(freshMappings);
+       await refreshAvailability(undefined, freshMappings, freshItems);
        logAction('GENERATE_MAPPINGS_DEPRECATED_CALL', { message: 'Called deprecated function' });
   };
 
   const upsertMapping = async (mapping: SupplierProductMap) => {
         await db.upsertMapping(mapping);
-        // Optimistic update
-        setMappings(prev => {
-             const exists = prev.some(m => m.id === mapping.id || (m.supplierId === mapping.supplierId && m.supplierSku === mapping.supplierSku));
-             return exists
-               ? prev.map(m => (m.id === mapping.id || (m.supplierId === mapping.supplierId && m.supplierSku === mapping.supplierSku)) ? mapping : m)
-               : [...prev, mapping];
-        });
-        await refreshAvailability(undefined, [...mappings.filter(m => m.id !== mapping.id && !(m.supplierId === mapping.supplierId && m.supplierSku === mapping.supplierSku)), mapping]);
+        // Refresh authoritative rows after saving: the same supplier SKU can
+        // have multiple item mappings, including in sequential batch updates.
+        const [freshItems, freshMappings] = await Promise.all([db.getItems(), db.getMappings()]);
+        setItems(freshItems);
+        setMappings(freshMappings);
+        await refreshAvailability(undefined, freshMappings, freshItems);
         logAction('MAPPING_UPSERTED', { mappingId: mapping.id, productId: mapping.productId, supplierId: mapping.supplierId, status: mapping.mappingStatus });
   };
 
