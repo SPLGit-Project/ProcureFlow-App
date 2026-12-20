@@ -377,7 +377,7 @@ interface AppContextType {
 
   // Item Master CRUD
   addItem: (item: Item) => Promise<void>;
-  updateItem: (item: Item) => Promise<void>;
+  updateItem: (item: Item, updatePrice?: boolean) => Promise<void>;
   deleteItem: (itemId: string) => Promise<void>;
   archiveItem: (itemId: string) => Promise<void>;
   reactivateItem: (itemId: string) => Promise<void>;
@@ -3445,10 +3445,10 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
             throw e;
         }
   };
-  const updateItem = async (item: Item) => {
+  const updateItem = async (item: Item, updatePrice = false) => {
         try {
-            await db.updateItem(item);
-            setItems(prev => prev.map(i => i.id === item.id ? item : i));
+            const unitPrice = await db.updateItem(item, updatePrice);
+            setItems(prev => prev.map(i => i.id === item.id ? { ...item, unitPrice } : i));
             logAction('ITEM_UPDATED', { itemId: item.id, name: item.name });
         } catch (e) {
              console.error("AppContext: Failed to update item", e);

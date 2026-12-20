@@ -264,10 +264,10 @@ const Settings = () => {
   );
 
 
-    const handleWizardSave = async (itemData: Partial<Item>) => {
+    const handleWizardSave = async (itemData: Partial<Item>, updatePrice = false) => {
         try {
             if (editingItem) {
-                await updateItem({ ...editingItem, ...itemData });
+                await updateItem({ ...editingItem, ...itemData }, updatePrice);
                 success('Item updated successfully');
             } else {
                 // Ensure new items have a UUID
@@ -721,7 +721,7 @@ const Settings = () => {
       if (!item) return;
       
       const updated = { ...item, [field]: value };
-      await updateItem(updated);
+      await updateItem(updated, field === 'unitPrice');
   };
 
   // --- Snapshot Form State ---
@@ -3035,7 +3035,7 @@ const Settings = () => {
           supplierId: itemForm.supplierId || '',
           activeFlag: true
       }; 
-      editingItem ? updateItem(newItem) : addItem(newItem); 
+      editingItem ? updateItem(newItem, newItem.unitPrice !== editingItem.unitPrice) : addItem(newItem); 
       setIsItemFormOpen(false); 
   };
 

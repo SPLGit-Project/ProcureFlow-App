@@ -384,11 +384,11 @@ const POCreate = () => {
         let isMapped = false;
 
         if (selectedSupplierId && mappings) {
-             const { mapping, snapshot, hasConflict } = resolveStockPool(
+             const { mapping, snapshot, hasConflict, hasPriceConflict } = resolveStockPool(
                  internalItem.id, selectedSupplierId, suppliers, mappings, stockSnapshots || [], internalItem
              );
              const sourcePrice = snapshot?.sellPrice ?? snapshot?.unitPrice;
-             priceKnown = !hasConflict && sourcePrice != null && Number.isFinite(Number(sourcePrice)) && Number(sourcePrice) >= 0;
+             priceKnown = !hasConflict && !hasPriceConflict && sourcePrice != null && Number.isFinite(Number(sourcePrice)) && Number(sourcePrice) >= 0;
              
              if (mapping) {
                  isMapped = true;

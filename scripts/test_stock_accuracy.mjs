@@ -112,6 +112,22 @@ await check('An offer price comes from the exact row selected for its stock pool
   assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 20.55);
 });
 
+await check('Indistinguishable offers with different prices are unavailable', () => {
+  const item = { id: 'a', sku: 'ITEM-A', name: 'Bath robe', supplierId: 'supplier' };
+  const first = { ...snapshot, id: 'a', productName: 'Bath robe', customerStockCode: 'ITEM-A', sellPrice: 20.55 };
+  const other = { ...first, id: 'b', sellPrice: 2.55 };
+  assert.equal(resolveStockPool('a', 'supplier', suppliers, maps, [first, other], item).hasPriceConflict, true);
+  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 0);
+});
+
+await check('A distinct customer offer can be selected from the same stock pool', () => {
+  const item = { id: 'a', sku: 'ITEM-A', name: 'Bath robe', supplierId: 'supplier' };
+  const first = { ...snapshot, id: 'a', productName: 'Bath robe', customerStockCode: 'ITEM-A', sellPrice: 20.55 };
+  const other = { ...first, id: 'b', customerStockCode: 'ITEM-B', sellPrice: 2.55 };
+  assert.equal(resolveStockPool('a', 'supplier', suppliers, maps, [first, other], item).hasPriceConflict, false);
+  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 20.55);
+});
+
 await check('Carton is taken from the selected supplier pool and unknowns remain blank', () => {
   const pool = (rows) => resolveStockPool('a', 'supplier', suppliers, maps, rows);
   assert.equal(pool([{ ...snapshot, cartonQty: 12 }]).cartonQty, 12);

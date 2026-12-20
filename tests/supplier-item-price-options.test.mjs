@@ -15,7 +15,7 @@ const item = {
 test('supplier price is the default and explicit additional price remains selectable', () => {
   const options = getSupplierItemPriceOptions(item, new Set(['supplier-a', 'alias']), 5.50);
   assert.deepEqual(options.map(option => [option.id, option.price, option.isDefault]), [
-    ['supplier-current', 5.50, true], ['special', 3.25, false],
+    ['supplier-current', 5.50, true], ['base', 4, false], ['special', 3.25, false],
   ]);
   assert.match(options[1].label, /Additional app price/);
   assert.equal(item.specs.priceOptions[1].label, 'Special contract');
@@ -33,7 +33,7 @@ test('missing extra options do not create an implicit master-price override', ()
 
 test('unassigned item-level options remain visible with their supplier scope stated', () => {
   const options = getSupplierItemPriceOptions({ ...item, supplierId: '' }, new Set(['supplier-b']), 8);
-  assert.deepEqual(options.map(option => [option.id, option.price]), [['supplier-current', 8], ['special', 3.25]]);
+  assert.deepEqual(options.map(option => [option.id, option.price]), [['supplier-current', 8], ['base', 4], ['special', 3.25]]);
   assert.match(options[1].label, /supplier unspecified/);
 });
 
@@ -43,4 +43,15 @@ test('stored prices without an explicit default stay available', () => {
   }, new Set(['supplier-b']), 8);
   assert.deepEqual(options.map(option => [option.id, option.price]), [['supplier-current', 8], ['extra', 9]]);
   assert.match(options[1].label, /supplier unspecified/);
+});
+
+test('an explicitly named app default remains selectable after a supplier price change', () => {
+  const options = getSupplierItemPriceOptions({
+    ...item, unitPrice: 12.5,
+    specs: { priceOptions: [{ id: 'contract', label: 'Contract VIP', price: 4, isDefault: true }] },
+  }, new Set(['supplier-a']), 12.5, true);
+  assert.deepEqual(options.map(option => [option.id, option.price, option.isDefault]), [
+    ['supplier-current', 12.5, true], ['contract', 4, false],
+  ]);
+  assert.match(options[1].label, /Additional app price: Contract VIP/);
 });

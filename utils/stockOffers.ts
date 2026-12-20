@@ -21,6 +21,9 @@ export function resolveStockPool(itemId: string, supplierId: string,
   const isNcc = canonical.includes('ncc');
   const itemMatches = item ? matches.filter(s => code(s.productName) === code(item.name)) : [];
   if (itemMatches.length) matches = itemMatches;
+  const customerMatches = item?.sku ? matches.filter(s =>
+    [s.customerStockCode, s.customerStockCodeRaw, s.customerStockCodeNorm].some(value => code(value) === code(item.sku))) : [];
+  if (customerMatches.length) matches = customerMatches;
   const snapshot = matches.sort((a, b) => Date.parse(b.snapshotDate) - Date.parse(a.snapshotDate) ||
     (isNcc ? Number(b.stockType === 'CUSTOM') - Number(a.stockType === 'CUSTOM') : 0) || (a.id || '').localeCompare(b.id))[0];
   const poolSku = snapshot?.sourceSupplierSku || snapshot?.supplierSku || mapping?.supplierSku;
@@ -35,6 +38,10 @@ export function resolveStockPool(itemId: string, supplierId: string,
   const sameDateMatches = snapshot ? matches.filter(s => Date.parse(s.snapshotDate) === Date.parse(snapshot.snapshotDate) && (!isNcc || s.stockType === snapshot.stockType)) : [];
   const ambiguousMapping = new Set(sameDateMatches.map(s => code(s.sourceSupplierSku || s.supplierSku))).size > 1;
   const hasConflict = ambiguousMapping || new Set(peers.map(s => Number(s.availableQty ?? s.stockOnHand ?? 0))).size > 1;
+  const hasPriceConflict = new Set(sameDateMatches.map(s => {
+    const price = s.sellPrice ?? s.unitPrice;
+    return price == null ? 'missing' : String(Number(price));
+  })).size > 1;
   const cartonRows = peers.length ? peers : snapshot ? [snapshot] : [];
   const cartonValues = cartonRows.map(row => Number(row.cartonQty));
   const distinctCartons = new Set(cartonValues);
@@ -43,7 +50,7 @@ export function resolveStockPool(itemId: string, supplierId: string,
     ? cartonValues[0]
     : null;
   return { mapping, snapshot, supplierIds: ids, itemIds, canonical, cartonQty,
-    hasConflict, priceVaries: new Set(peers.map(s => Number(s.sellPrice ?? s.unitPrice ?? 0))).size > 1,
+    hasConflict, hasPriceConflict, priceVaries: new Set(peers.map(s => Number(s.sellPrice ?? s.unitPrice ?? 0))).size > 1,
     key: `${canonical}:${code(poolSku) || itemId}${isNcc && poolCustomerCode ? ':' + poolCustomerCode : ''}` };
 }
 
@@ -51,7 +58,7 @@ export function resolveStockPool(itemId: string, supplierId: string,
 export function getSupplierOfferPrice(item: Item, supplierId: string,
   suppliers: Array<{ id: string; name: string }>, mappings: SupplierProductMap[], snapshots: SupplierStockSnapshot[]): number {
   const pool = resolveStockPool(item.id, supplierId, suppliers, mappings, snapshots, item);
-  if (pool.hasConflict) return 0;
+  if (pool.hasConflict || pool.hasPriceConflict) return 0;
   const supplierPrice = Number(pool.snapshot?.sellPrice ?? pool.snapshot?.unitPrice ?? 0);
   return Number.isFinite(supplierPrice) && supplierPrice > 0 ? supplierPrice : 0;
 }

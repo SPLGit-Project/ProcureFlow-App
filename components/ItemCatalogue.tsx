@@ -832,7 +832,9 @@ export default function ItemCatalogue() {
         // Use only the confirmed supplier report. The catalogue price is exported separately.
         const reportItem = { ...toItem(stock.item), supplierId: '', unitPrice: 0 };
         const unitPrice = getSupplierOfferPrice(reportItem, supplierId, supplierDirectory, stock.mappings, snapshots);
-        return { cartonSize: stock.pool.cartonQty, unitPrice: unitPrice > 0 ? unitPrice : null };
+        const sourcePrice = stock.pool.snapshot.sellPrice ?? stock.pool.snapshot.unitPrice;
+        const known = !stock.pool.hasConflict && !stock.pool.hasPriceConflict && sourcePrice != null && Number.isFinite(Number(sourcePrice)) && Number(sourcePrice) >= 0;
+        return { cartonSize: stock.pool.cartonQty, unitPrice: known ? unitPrice : null };
       });
       XLSX.writeFile(workbook, `Item_Catalogue_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
       success('Catalogue exported successfully');
@@ -887,10 +889,12 @@ export default function ItemCatalogue() {
     }
   };
 
-  const handleWizardSave = async (itemData: Partial<Item>) => {
+  const handleWizardSave = async (itemData: Partial<Item>, updatePrice = false) => {
     if (!editingItem) return;
     try {
-      await updateItem({ ...toItem(editingItem), ...itemData });
+      const original = contextItems.find(item => item.id === editingItem.id);
+      if (!original) throw new Error('Full item details are unavailable. Refresh and try again.');
+      await updateItem({ ...original, ...itemData }, updatePrice);
       success('Item updated successfully');
       setEditingItem(null);
       await Promise.all([loadData(true), reloadData(true)]);
@@ -1714,7 +1718,7 @@ export default function ItemCatalogue() {
           isOpen
           onClose={() => setEditingItem(null)}
           onSave={handleWizardSave}
-          existingItem={toItem(editingItem)}
+          existingItem={contextItems.find(item => item.id === editingItem.id) ?? toItem(editingItem)}
           items={contextItems}
           suppliers={suppliers}
           attributeOptions={attributeOptions}

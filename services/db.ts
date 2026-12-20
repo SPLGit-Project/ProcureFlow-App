@@ -420,11 +420,8 @@ export const db = {
             };
 
             const priceOptions = normalizeItemPriceOptions(mappedItem);
-            const defaultPrice = getDefaultItemPriceOption({ ...mappedItem, priceOptions }).price;
-
             return {
                 ...mappedItem,
-                unitPrice: defaultPrice,
                 priceOptions,
                 specs: {
                     ...(mappedItem.specs || {}),
@@ -1651,16 +1648,14 @@ export const db = {
         if (error) throw error;
     },
 
-    updateItem: async (item: Item): Promise<void> => {
+    updateItem: async (item: Item, updatePrice = false): Promise<number> => {
         const norm = normalizeItemCode(item.sku);
         const specsWithPricing = buildItemSpecsWithPriceOptions(item);
-        const priceOptions = normalizeItemPriceOptions({ ...item, specs: specsWithPricing });
-        const defaultPrice = getDefaultItemPriceOption({ ...item, specs: specsWithPricing, priceOptions }).price;
         const res = await supabase.from('items').update({
             sku: item.sku,
             name: item.name,
             description: item.description,
-            unit_price: defaultPrice,
+            ...(updatePrice ? { unit_price: item.unitPrice } : {}),
             uom: item.uom,
             upq: item.upq,
             category: item.category,
@@ -1688,9 +1683,10 @@ export const db = {
             cog_flag: item.cogFlag,
             cog_customer: item.cogCustomer,
             specs: specsWithPricing
-        }, { count: 'exact' }).eq('id', item.id).select('id');
+        }, { count: 'exact' }).eq('id', item.id).select('id, unit_price');
 
         assertMutationAffected(res, 'Failed to update item. Permission denied or item not found.');
+        return Number(res.data![0].unit_price);
     },
 
     deleteItem: async (itemId: string): Promise<void> => {

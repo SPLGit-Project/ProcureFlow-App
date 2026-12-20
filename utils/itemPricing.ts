@@ -91,9 +91,9 @@ export function getSupplierItemPriceOptions(
         : Array.isArray(specs.priceOptions) ? specs.priceOptions
         : Array.isArray(specs.price_options) ? specs.price_options as ItemPriceOption[]
         : [];
-    const hasExplicitDefault = stored.some(option => option?.isDefault && option.activeFlag !== false);
     const extras = normalizeItemPriceOptions(item)
-        .filter(option => option.id !== current.id && (!option.isDefault || (stored.length > 0 && !hasExplicitDefault)))
+        .filter(option => option.id !== current.id && stored.length > 0 &&
+            !(option.id === 'standard' && option.label === 'Standard' && option.price === item.unitPrice))
         .map(option => ({
             ...option,
             label: item.supplierId

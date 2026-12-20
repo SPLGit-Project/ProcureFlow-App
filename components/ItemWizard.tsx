@@ -12,7 +12,7 @@ import { EntityAuditPanel } from './EntityAuditPanel.tsx';
 interface ItemWizardProps {
     isOpen: boolean;
     onClose: () => void;
-    onSave: (item: Partial<Item>) => Promise<void>;
+    onSave: (item: Partial<Item>, updatePrice?: boolean) => Promise<void>;
     existingItem?: Item | null;
     items?: Item[];
     suppliers: Supplier[];
@@ -46,11 +46,10 @@ export const ItemWizard: React.FC<ItemWizardProps> = ({
                 ? { ...existingItem }
                 : { status: 'ACTIVE', activeFlag: true, unitPrice: 0 };
             const priceOptions = normalizeItemPriceOptions(baseData);
-            const defaultPrice = getDefaultItemPriceOption({ ...baseData, priceOptions }).price;
 
             setFormData({
                 ...baseData,
-                unitPrice: defaultPrice,
+                unitPrice: baseData.unitPrice ?? 0,
                 priceOptions,
                 specs: {
                     ...(baseData.specs || {}),
@@ -100,9 +99,11 @@ export const ItemWizard: React.FC<ItemWizardProps> = ({
                 priceOptions: updater(current)
             });
             const defaultPrice = getDefaultItemPriceOption({ ...prev, priceOptions: updated }).price;
+            const oldDefault = getDefaultItemPriceOption({ ...prev, priceOptions: current });
+            const newDefault = getDefaultItemPriceOption({ ...prev, priceOptions: updated });
             return {
                 ...prev,
-                unitPrice: defaultPrice,
+                unitPrice: oldDefault.id !== newDefault.id || oldDefault.price !== newDefault.price ? defaultPrice : prev.unitPrice,
                 priceOptions: updated,
                 specs: {
                     ...(prev.specs || {}),
@@ -129,6 +130,7 @@ export const ItemWizard: React.FC<ItemWizardProps> = ({
                 : opt
             );
         });
+        setFormData(prev => ({ ...prev, unitPrice: nextPrice }));
     };
 
     const handleAddPriceOption = () => {
@@ -219,7 +221,7 @@ export const ItemWizard: React.FC<ItemWizardProps> = ({
             const normalizedPriceOptions = normalizeItemPriceOptions(formData);
             const payload: Partial<Item> = {
                 ...formData,
-                unitPrice: getDefaultItemPriceOption({ ...formData, priceOptions: normalizedPriceOptions }).price,
+                unitPrice: formData.unitPrice,
                 priceOptions: normalizedPriceOptions,
                 specs: {
                     ...(formData.specs || {}),
@@ -227,7 +229,7 @@ export const ItemWizard: React.FC<ItemWizardProps> = ({
                 }
             };
 
-            await onSave(payload);
+            await onSave(payload, !existingItem || formData.unitPrice !== existingItem.unitPrice);
             onClose();
         } catch (error) {
             console.error(error);
