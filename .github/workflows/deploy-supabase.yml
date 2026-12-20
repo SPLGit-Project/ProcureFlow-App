@@ -71,6 +71,26 @@ jobs:
             exit 0
           fi
 
+          # Deploy the reviewed source-file function separately from other
+          # Supabase changes, without touching the mail or Azure proxy secrets.
+          source_change=false
+          source_only=true
+          while IFS= read -r path; do
+            case "$path" in
+              supabase/functions/download-supplier-source-report/*|supabase/migrations/20261218024200_supplier_source_reports.sql) source_change=true ;;
+              .github/workflows/deploy-supabase.yml) ;;
+              *) source_only=false ;;
+            esac
+          done <<< "$changed_paths"
+          if [[ "$source_change" == true ]]; then
+            if [[ "$source_only" != true ]]; then
+              echo "::error::Release supplier-source changes separately from other Supabase changes."
+              exit 1
+            fi
+            echo 'source_reports_only=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           # Keep the normal linked migration steps for the staged escalation release.
           # An escalation-only change does not need an Azure DB proxy refresh.
           if [[ "$BEFORE_SHA" != "$(git rev-parse HEAD^ 2>/dev/null)" ]]; then
@@ -123,7 +143,7 @@ jobs:
         run: supabase db push --linked --skip-vault --yes
 
       - name: Set Azure AD service principal secrets on edge function
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true'
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -137,7 +157,7 @@ jobs:
             --project-ref "$SUPABASE_PROJECT_REF"
 
       - name: Deploy azure-db-proxy edge function
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true'
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
         run: |
           supabase functions deploy azure-db-proxy \
             --project-ref "$SUPABASE_PROJECT_REF" \
@@ -145,7 +165,7 @@ jobs:
             --import-map supabase/functions/import_map.json
 
       - name: Verify edge function authentication
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true'
+        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
         run: |
           status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             "https://${SUPABASE_PROJECT_REF}.supabase.co/functions/v1/azure-db-proxy")
@@ -156,6 +176,14 @@ jobs:
         run: |
           node --test tests/requester-approval-mail-edge.test.mjs
           supabase functions deploy send-notification-email \
+            --project-ref "$SUPABASE_PROJECT_REF" \
+            --use-api \
+            --no-verify-jwt
+
+      - name: Deploy the supplier source download function
+        if: inputs.plan_only != true && steps.scope.outputs.source_reports_only == 'true'
+        run: |
+          supabase functions deploy download-supplier-source-report \
             --project-ref "$SUPABASE_PROJECT_REF" \
             --use-api \
             --no-verify-jwt

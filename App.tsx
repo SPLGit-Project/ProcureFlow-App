@@ -62,6 +62,7 @@ const FinanceView = lazy(() => import('./components/FinanceView.tsx'));
 const Settings = lazy(() => import('./components/Settings.tsx'));
 const HelpGuide = lazy(() => import('./components/HelpGuide.tsx'));
 const ReportingView = lazy(() => import('./components/ReportingView.tsx'));
+const SupplierSourceReports = lazy(() => import('./components/SupplierSourceReports.tsx'));
 const HistoryView = lazy(() => import('./components/HistoryView.tsx'));
 const ActiveRequestsView = lazy(() => import('./components/ActiveRequestsView.tsx'));
 const SmartBuyingDashboard = lazy(() => import('./components/SmartBuyingDashboard.tsx'));
@@ -164,6 +165,7 @@ function App() {
               <Route path="finance" element={<Suspense fallback={<LoadingSpinner />}><FinanceView /></Suspense>} />
               <Route path="settings" element={<Suspense fallback={<LoadingSpinner />}><Settings /></Suspense>} />
               <Route path="reports" element={<Suspense fallback={<LoadingSpinner />}><ReportingView /></Suspense>} />
+              <Route path="reports/supplier-source-files" element={<Suspense fallback={<LoadingSpinner />}><SupplierSourceReports /></Suspense>} />
               <Route path="reports/eom" element={<Suspense fallback={<LoadingSpinner />}><EOMTrackingView /></Suspense>} />
               <Route path="reports/linen-budget" element={<Suspense fallback={<LoadingSpinner />}><LinenBudgetView /></Suspense>} />
               <Route path="history" element={<Suspense fallback={<LoadingSpinner />}><HistoryView /></Suspense>} />
