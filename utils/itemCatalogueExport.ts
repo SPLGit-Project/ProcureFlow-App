@@ -19,7 +19,7 @@ export function buildCatalogueWorkbook(
     groupItems.map(item => ({ ...item.fields, Supplier: name, 'Item ID': item.id })),
   );
   const header = [...columns.slice(0, 2), 'Supplier', ...columns.slice(2), 'Item ID'];
-  const sheet = XLSX.utils.json_to_sheet(rows, { header });
+  const sheet = XLSX.utils.json_to_sheet(rows, { header, cellDates: true, dateNF: 'dd mmm yyyy' });
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, sheet, 'Item Catalogue');
   return workbook;
