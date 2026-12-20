@@ -9,7 +9,7 @@ LANGUAGE sql STABLE SET search_path = '' AS $$
    AND m.supplier_id IN (SELECT id FROM ids) AND m.mapping_status='CONFIRMED'
    ORDER BY coalesce(m.manual_override,false) DESC, coalesce(m.match_priority,0) DESC, m.id LIMIT 1
  ), candidates AS (
-   SELECT s.*, (private.stock_code(s.supplier_sku)=private.stock_code(m.supplier_sku)) AS exact_sku,
+   SELECT s.*, (private.stock_code(s.supplier_sku)<>'' AND private.stock_code(s.supplier_sku)=private.stock_code(m.supplier_sku)) AS exact_sku,
      (private.stock_code(s.product_name)=private.stock_code(i.name)) AS exact_name,
      private.stock_code(coalesce(nullif(s.customer_stock_code_raw,''),s.customer_stock_code_norm)) AS customer_code,
      (private.stock_code(coalesce(nullif(s.customer_stock_code_raw,''),s.customer_stock_code_norm)) <> '' AND
@@ -17,9 +17,9 @@ LANGUAGE sql STABLE SET search_path = '' AS $$
        private.stock_code(coalesce(nullif(btrim(m.supplier_customer_stock_code),''),i.sku))) AS exact_customer
    FROM public.stock_snapshots s, mapping m LEFT JOIN public.items i ON i.id=m.product_id
    WHERE s.supplier_id IN (SELECT id FROM ids)
-   AND (private.stock_code(s.supplier_sku)=private.stock_code(m.supplier_sku)
-     OR private.stock_code(s.customer_stock_code_raw) IN (private.stock_code(m.supplier_sku),private.stock_code(m.supplier_customer_stock_code),private.stock_code(i.sku))
-     OR private.stock_code(s.customer_stock_code_norm) IN (private.stock_code(m.supplier_sku),private.stock_code(m.supplier_customer_stock_code),private.stock_code(i.sku)))
+   AND ((private.stock_code(s.supplier_sku)<>'' AND private.stock_code(s.supplier_sku) IN (private.stock_code(m.supplier_sku),private.stock_code(m.supplier_customer_stock_code),private.stock_code(i.sku)))
+     OR (private.stock_code(s.customer_stock_code_raw)<>'' AND private.stock_code(s.customer_stock_code_raw) IN (private.stock_code(m.supplier_sku),private.stock_code(m.supplier_customer_stock_code),private.stock_code(i.sku)))
+     OR (private.stock_code(s.customer_stock_code_norm)<>'' AND private.stock_code(s.customer_stock_code_norm) IN (private.stock_code(m.supplier_sku),private.stock_code(m.supplier_customer_stock_code),private.stock_code(i.sku))))
  ), sku_filtered AS (
    SELECT * FROM candidates WHERE NOT EXISTS(SELECT 1 FROM candidates WHERE exact_sku) OR exact_sku
  ), identified AS (

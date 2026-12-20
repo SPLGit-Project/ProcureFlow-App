@@ -14,10 +14,14 @@ export function resolveStockPool(itemId: string, supplierId: string,
     .sort((a, b) => Number(b.manualOverride) - Number(a.manualOverride) || (b.matchPriority || 0) - (a.matchPriority || 0) || (a.id || '').localeCompare(b.id));
   const mapping = maps[0];
   const candidates = snapshots.filter(s => ids.has(s.supplierId));
-  const exact = mapping ? candidates.filter(s => code(s.supplierSku) === code(mapping.supplierSku)) : [];
-  const targets = new Set([mapping?.supplierSku, mapping?.supplierCustomerStockCode, mapping?.internalSku].filter(Boolean).map(code));
+  const mappedSku = code(mapping?.supplierSku);
+  const exact = mappedSku ? candidates.filter(s => code(s.supplierSku) === mappedSku) : [];
+  const targets = new Set([mapping?.supplierSku, mapping?.supplierCustomerStockCode, mapping?.internalSku, item?.sku].map(code).filter(Boolean));
   let matches = exact.length ? exact : candidates.filter(s =>
-    [s.supplierSku, s.customerStockCode, s.customerStockCodeRaw, s.customerStockCodeNorm].some(c => !!c && targets.has(code(c))));
+    [s.supplierSku, s.customerStockCode, s.customerStockCodeRaw, s.customerStockCodeNorm].some(c => {
+      const candidateCode = code(c);
+      return candidateCode !== '' && targets.has(candidateCode);
+    }));
   const isNcc = canonical.includes('ncc');
   // Establish the customer identity before applying freshness. A product name
   // is descriptive and may change in a later supplier report.

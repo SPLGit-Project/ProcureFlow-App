@@ -68,6 +68,44 @@ test('same supplier fixtures agree between client and actual SQL migration', asy
         assert.equal(getSupplierOfferPrice(item,u(2),suppliers,mappings,rows), 0, fixture.name);
       }
     }
+    // Blank customer or supplier codes must never match an unrelated stock row.
+    // The server guard must fail closed when the confirmed SKU has no snapshot.
+    await db.query('UPDATE items SET sku=NULL WHERE id=$1',[item.id]);
+    await db.query("INSERT INTO po_requests(id,status,supplier_id) VALUES ($1,'CANCELLED',$2)",[u(70),u(2)]);
+    await db.query("INSERT INTO po_lines VALUES ($1,$2,$3,'EXPECTED',1,0,false,NULL)",[u(71),u(70),item.id]);
+    for (const {mapSku, snapshotSku, raw, norm} of [
+      {mapSku:'EXPECTED',snapshotSku:'UNRELATED',raw:null,norm:null},
+      {mapSku:'EXPECTED',snapshotSku:'UNRELATED',raw:'  ',norm:''},
+      {mapSku:'  ',snapshotSku:'',raw:null,norm:null},
+    ]) {
+      await db.query('UPDATE supplier_product_map SET supplier_sku=$2 WHERE id=$1',[u(4),mapSku]);
+      await db.exec('DELETE FROM stock_snapshots');
+      await db.query('INSERT INTO stock_snapshots VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[u(72),u(2),snapshotSku,'UNRELATED','Unrelated',raw,norm,'2026-12-14',999,999,null]);
+      const mapping = [{...mappings[0],supplierSku:mapSku}];
+      const unrelated = {...row(72,'2026-12-14T00:00:00Z','Unrelated',raw,999,55),supplierSku:snapshotSku,sourceSupplierSku:'UNRELATED',customerStockCodeNorm:norm};
+      const client = resolveStockPool(item.id,u(2),suppliers,mapping,[unrelated],{...item,sku:''});
+      const database = (await db.query('SELECT * FROM private.stock_pool($1,$2)',[item.id,u(2)])).rows[0];
+      assert.equal(client.snapshot,undefined,`client must reject blank match: ${JSON.stringify({mapSku,raw,norm})}`);
+      assert.equal(database.snapshot_at,null,`database must reject blank match: ${JSON.stringify({mapSku,raw,norm})}`);
+      assert.equal(Number(database.baseline),0);
+      await assert.rejects(db.query('SELECT private.assert_reservation_capacity($1)',[u(70)]),/No verified supplier stock baseline/);
+    }
+    // A real nonblank customer-code match still supports fallback resolution.
+    await db.query('UPDATE supplier_product_map SET supplier_sku=$2, supplier_customer_stock_code=$3 WHERE id=$1',[u(4),'EXPECTED','CUSTOMER-REF']);
+    await db.exec('DELETE FROM stock_snapshots');
+    await db.query('INSERT INTO stock_snapshots VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[u(73),u(2),'UNRELATED','UNRELATED','Renamed','CUSTOMER-REF',null,'2026-12-14',50,50,null]);
+    const validMapping = [{...mappings[0],supplierSku:'EXPECTED',supplierCustomerStockCode:'CUSTOMER-REF'}];
+    const validRow = {...row(73,'2026-12-14T00:00:00Z','Renamed','CUSTOMER-REF',50,12),supplierSku:'UNRELATED',sourceSupplierSku:'UNRELATED'};
+    const validClient = resolveStockPool(item.id,u(2),suppliers,validMapping,[validRow],{...item,sku:''});
+    const validDatabase = (await db.query('SELECT * FROM private.stock_pool($1,$2)',[item.id,u(2)])).rows[0];
+    assert.equal(validClient.snapshot.id,u(73));
+    assert.equal(Number(validDatabase.baseline),100);
+    assert.notEqual(validDatabase.snapshot_at,null);
+    await db.query('UPDATE supplier_product_map SET supplier_customer_stock_code=NULL WHERE id=$1',[u(4)]);
+    await db.query('UPDATE items SET sku=$2 WHERE id=$1',[item.id,item.sku]);
+    await db.query('UPDATE supplier_product_map SET supplier_sku=$2 WHERE id=$1',[u(4),'POOL']);
+    await db.query('DELETE FROM po_lines WHERE id=$1',[u(71)]);
+    await db.query('DELETE FROM po_requests WHERE id=$1',[u(70)]);
     // Explicit supplier customer code is authoritative over the catalogue SKU.
     await db.query('UPDATE supplier_product_map SET supplier_customer_stock_code=$2 WHERE id=$1',[u(4),'SUPPLIER-CUSTOMER']);
     const requiredMappings = mappings.map(m => m.id === u(4) ? {...m,supplierCustomerStockCode:'SUPPLIER-CUSTOMER'} : m);
