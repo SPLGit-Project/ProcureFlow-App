@@ -13,6 +13,8 @@ import PageHeader from './PageHeader';
 import { generateItemCode } from '../utils/itemNameGenerator';
 import { buildCatalogueWorkbook } from '../utils/itemCatalogueExport.ts';
 import { groupCatalogueItems, type CatalogueSupplierLink } from '../utils/itemCatalogueSupplierGroups.ts';
+import { dateForLastOrdered, formatLastOrdered, matchesLastOrdered, compareLastOrdered, type LastOrderedFilter } from '../utils/catalogueLastOrdered.ts';
+import { catalogueHistoryScope, scopedCatalogueHistory, type CatalogueHistory } from '../utils/catalogueHistoryScope.ts';
 import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
@@ -401,6 +403,7 @@ export default function ItemCatalogue() {
     items: contextItems,
     currentUser,
     authSessionId,
+    activeSiteIds,
     isLoadingData,
   } = useApp();
   const { toasts, dismissToast, success, error: showError } = useToast();
@@ -430,6 +433,31 @@ export default function ItemCatalogue() {
   const [filterMaxPrice, setFilterMaxPrice] = useState('');
   const [filterMinGsm, setFilterMinGsm] = useState('');
   const [filterMaxGsm, setFilterMaxGsm] = useState('');
+  const [lastOrderedFilter, setLastOrderedFilter] = useState<LastOrderedFilter>('all');
+  const [lastOrderedFrom, setLastOrderedFrom] = useState('');
+  const [lastOrderedTo, setLastOrderedTo] = useState('');
+  const [lastOrderedSort, setLastOrderedSort] = useState<'none' | 'asc' | 'desc'>('none');
+  const [lastOrderedRetry, setLastOrderedRetry] = useState(0);
+  const [lastOrderedState, setLastOrdered] = useState<CatalogueHistory>({ key: '', status: 'loading', dates: {} });
+  const activeSiteKey = [...activeSiteIds].sort().join(',');
+  const historyScopeKey = catalogueHistoryScope(currentUser?.id, authSessionId, activeSiteIds);
+  const currentHistoryScope = useRef(historyScopeKey);
+  currentHistoryScope.current = historyScopeKey;
+  const lastOrdered = useMemo(() => scopedCatalogueHistory(lastOrderedState, historyScopeKey), [lastOrderedState, historyScopeKey]);
+  const historyDependent = lastOrderedFilter !== 'all' || !!lastOrderedFrom || !!lastOrderedTo || lastOrderedSort !== 'none';
+  useEffect(() => {
+    const controller = new AbortController();
+    setLastOrdered({ key: historyScopeKey, status: 'loading', dates: {} });
+    if (!currentUser || !activeSiteKey) {
+      setLastOrdered({ key: historyScopeKey, status: 'error', dates: {} });
+      return () => controller.abort();
+    }
+    db.getCatalogueLastOrdered(activeSiteKey.split(','), controller.signal).then(
+      dates => { if (!controller.signal.aborted && currentHistoryScope.current === historyScopeKey) setLastOrdered({ key: historyScopeKey, status: 'ready', dates }); },
+      () => { if (!controller.signal.aborted && currentHistoryScope.current === historyScopeKey) setLastOrdered({ key: historyScopeKey, status: 'error', dates: {} }); },
+    );
+    return () => controller.abort();
+  }, [historyScopeKey, lastOrderedRetry]);
   const [showFilters, setShowFilters] = useState(false);
 
   const disclosureSession = JSON.stringify([currentUser?.id, authSessionId]);
@@ -447,7 +475,7 @@ export default function ItemCatalogue() {
       exportRequest.current?.abort();
       exportRequest.current = null;
     };
-  }, [disclosureSession]);
+  }, [historyScopeKey]);
 
   const updateSearch = (next: string) => {
     setSearch(next);
@@ -600,7 +628,9 @@ export default function ItemCatalogue() {
   // ── Filtered rows ─────────────────────────────────────────────────────────
 
   const filtered = useMemo(() => {
+    if (historyDependent && lastOrdered.status !== 'ready') return [];
     return baseSet.filter(item => {
+      if (lastOrdered.status === 'ready' && !matchesLastOrdered(lastOrdered.dates[item.id], lastOrderedFilter, lastOrderedFrom, lastOrderedTo)) return false;
       if (activeTab === 'workflow' && !workflowItemIds.has(item.id)) return false;
       if (activeTab === 'legacy' && workflowItemIds.has(item.id)) return false;
       if (filterPool && item.item_pool !== filterPool) return false;
@@ -634,8 +664,9 @@ export default function ItemCatalogue() {
       if (search && !doesItemMatchSearch(item, search)) return false;
 
       return true;
-    });
+    }).sort((a, b) => lastOrderedSort === 'none' ? 0 : compareLastOrdered(lastOrdered.dates[a.id], lastOrdered.dates[b.id], lastOrderedSort));
   }, [
+    lastOrdered, historyDependent, lastOrderedFilter, lastOrderedFrom, lastOrderedTo, lastOrderedSort,
     baseSet, workflowItemIds, activeTab, search,
     filterPool, filterCatalog, filterCategory, filterMaterial, filterColour,
     filterRfid, filterMinPrice, filterMaxPrice, filterMinGsm, filterMaxGsm,
@@ -652,7 +683,7 @@ export default function ItemCatalogue() {
   const hasSubFilters = !!(
     search || filterPool || filterCatalog || filterCategory ||
     filterMaterial || filterColour || filterRfid !== null ||
-    filterMinPrice || filterMaxPrice || filterMinGsm || filterMaxGsm
+    filterMinPrice || filterMaxPrice || filterMinGsm || filterMaxGsm || lastOrderedFilter !== 'all' || lastOrderedFrom || lastOrderedTo
   );
 
   const activeFilterCount = (filterPool ? 1 : 0) +
@@ -662,7 +693,7 @@ export default function ItemCatalogue() {
     (filterColour ? 1 : 0) +
     (filterRfid !== null ? 1 : 0) +
     (filterMinPrice || filterMaxPrice ? 1 : 0) +
-    (filterMinGsm || filterMaxGsm ? 1 : 0);
+    (filterMinGsm || filterMaxGsm ? 1 : 0) + (lastOrderedFilter !== 'all' || lastOrderedFrom || lastOrderedTo ? 1 : 0);
 
   const clearSubFilters = () => {
     updateSearch('');
@@ -676,22 +707,27 @@ export default function ItemCatalogue() {
     setFilterMaxPrice('');
     setFilterMinGsm('');
     setFilterMaxGsm('');
+    setLastOrderedFilter('all');
+    setLastOrderedFrom('');
+    setLastOrderedTo('');
   };
 
   // ── Export ────────────────────────────────────────────────────────────────
 
   const handleExport = async () => {
-    if (exportRequest.current || isLoading || isLoadingData) return;
+    if (exportRequest.current || isLoading || isLoadingData || lastOrdered.status !== 'ready') return;
     const controller = new AbortController();
+    const exportScopeKey = historyScopeKey;
+    const isCurrent = () => !controller.signal.aborted && currentHistoryScope.current === exportScopeKey;
     exportRequest.current = controller;
     setIsExporting(true);
 
     try {
       const links = filtered.length ? await loadConfirmedSupplierLinks(controller.signal) : [];
-      if (controller.signal.aborted) return;
+      if (!isCurrent()) return;
       // The app's initial catalogue load can fall back to an empty supplier directory.
       const supplierDirectory = filtered.length && !suppliers.length ? await db.getSuppliers() : suppliers;
-      if (controller.signal.aborted) return;
+      if (!isCurrent()) return;
 
       const data = filtered.map(item => {
         const fields: Record<string, unknown> = {};
@@ -701,16 +737,18 @@ export default function ItemCatalogue() {
           if (col.key === 'active_flag') val = val !== false ? 'Active' : 'Archived';
           fields[col.label] = val ?? '';
         });
+        fields['Last Ordered'] = dateForLastOrdered(lastOrdered.dates[item.id]) ?? 'No request history';
         fields['Proposed MD Code'] = getProposedMdCode(item);
         fields['Source'] = workflowItemIds.has(item.id) ? 'Workflow' : 'Legacy';
         return { id: item.id, supplier_id: item.supplier_id, fields };
       });
-      const columns = [...EXPORT_COLUMNS.map(col => col.label), 'Proposed MD Code', 'Source'];
+      const columns = [...EXPORT_COLUMNS.map(col => col.label), 'Proposed MD Code', 'Source', 'Last Ordered'];
       const workbook = buildCatalogueWorkbook(data, columns, links, getCanonicalSupplierMap(supplierDirectory));
+      if (!isCurrent()) return;
       XLSX.writeFile(workbook, `Item_Catalogue_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
       success('Catalogue exported successfully');
     } catch {
-      if (!controller.signal.aborted) showError('Could not export the catalogue with supplier details. Try again.');
+      if (isCurrent()) showError('Could not export the catalogue with supplier details. Try again.');
     } finally {
       if (exportRequest.current === controller) {
         exportRequest.current = null;
@@ -865,7 +903,7 @@ export default function ItemCatalogue() {
 
           <button
             onClick={handleExport}
-            disabled={isExporting || isLoading || isLoadingData}
+            disabled={isExporting || isLoading || isLoadingData || lastOrdered.status !== 'ready'}
             aria-busy={isExporting}
             className="flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest text-gray-500 bg-white dark:bg-nocturne border border-gray-100 dark:border-gray-800 rounded-xl hover:bg-gray-50 dark:hover:bg-white/5 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
           >
@@ -983,6 +1021,20 @@ export default function ItemCatalogue() {
       {/* Filter panel — structured controls */}
       {showFilters && (
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 p-5 bg-gray-50 dark:bg-white/5 rounded-2xl border border-gray-100 dark:border-gray-800">
+          <div className="space-y-1.5">
+            <label htmlFor="last-ordered-sort" className="text-[10px] font-black uppercase tracking-widest text-gray-400">Sort Last Ordered</label>
+            <select id="last-ordered-sort" value={lastOrderedSort} disabled={lastOrdered.status !== 'ready'} onChange={e => setLastOrderedSort(e.target.value as 'none' | 'asc' | 'desc')} className="w-full px-3 py-2 text-sm border border-gray-200 dark:border-gray-700 rounded-xl bg-white dark:bg-nocturne text-gray-700 dark:text-gray-300">
+              <option value="none">Default order</option><option value="desc">Newest first</option><option value="asc">Oldest first</option>
+            </select>
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="last-ordered-filter" className="text-[10px] font-black uppercase tracking-widest text-gray-400">Last Ordered</label>
+            <select id="last-ordered-filter" value={lastOrderedFilter} disabled={lastOrdered.status !== 'ready'} onChange={e => { setLastOrderedFilter(e.target.value as LastOrderedFilter); if (e.target.value === 'none') { setLastOrderedFrom(''); setLastOrderedTo(''); } }} className="w-full px-3 py-2 text-sm border border-gray-200 dark:border-gray-700 rounded-xl bg-white dark:bg-nocturne text-gray-700 dark:text-gray-300">
+              <option value="all">All history</option><option value="history">Has request history</option><option value="none">No request history</option>
+            </select>
+          </div>
+          <div className="space-y-1.5"><label htmlFor="last-ordered-from" className="text-[10px] font-black uppercase tracking-widest text-gray-400">Last ordered from</label><input id="last-ordered-from" type="date" value={lastOrderedFrom} disabled={lastOrdered.status !== 'ready' || lastOrderedFilter === 'none'} onChange={e => setLastOrderedFrom(e.target.value)} className="w-full px-3 py-2 text-sm border rounded-xl dark:bg-nocturne" /></div>
+          <div className="space-y-1.5"><label htmlFor="last-ordered-to" className="text-[10px] font-black uppercase tracking-widest text-gray-400">Last ordered to</label><input id="last-ordered-to" type="date" value={lastOrderedTo} disabled={lastOrdered.status !== 'ready' || lastOrderedFilter === 'none'} onChange={e => setLastOrderedTo(e.target.value)} className="w-full px-3 py-2 text-sm border rounded-xl dark:bg-nocturne" /></div>
           <div className="space-y-1.5">
             <label className="text-[10px] font-black uppercase tracking-widest text-gray-400">Item Pool</label>
             <select
@@ -1194,6 +1246,11 @@ export default function ItemCatalogue() {
               </button>
             ))}
           </div>
+          <p className="basis-full text-xs text-gray-500">Last Ordered uses completed receipts for requests you can view in the selected sites.</p>
+          {lastOrdered.status === 'error' && <div role="alert" className="basis-full text-xs text-red-600">
+            Last Ordered is unavailable for the selected sites.
+            <button type="button" onClick={() => setLastOrderedRetry(value => value + 1)} className="ml-2 underline font-semibold">Retry</button>
+          </div>}
           {activeTab !== 'workflow' && !isLoading && (
             <span className="ml-auto text-[10px] text-gray-400">
               MD codes for legacy items are proposals only — computed client-side, not written to the database
@@ -1215,8 +1272,13 @@ export default function ItemCatalogue() {
         ) : filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-24 text-gray-400">
             <BookOpen size={48} className="mb-4 opacity-20" />
-            <p className="font-bold text-sm tracking-tight">No items match your filters.</p>
-            {hasSubFilters && (
+            <p className="font-bold text-sm tracking-tight">{historyDependent && lastOrdered.status !== 'ready' ? (lastOrdered.status === 'loading' ? 'Loading Last Ordered for the selected sites…' : 'Last Ordered is unavailable; filtered results cannot be shown.') : 'No items match your filters.'}</p>
+            {historyDependent && lastOrdered.status !== 'ready' && (
+              <button type="button" onClick={() => { setLastOrderedFilter('all'); setLastOrderedFrom(''); setLastOrderedTo(''); setLastOrderedSort('none'); }} className="mt-2 text-xs underline hover:opacity-100">
+                Show items without Last Ordered filters or sorting
+              </button>
+            )}
+            {hasSubFilters && !(historyDependent && lastOrdered.status !== 'ready') && (
               <button onClick={clearSubFilters} className="mt-2 text-xs underline opacity-60 hover:opacity-100">
                 Clear filters
               </button>
@@ -1325,6 +1387,7 @@ export default function ItemCatalogue() {
                           </div>
                         </div>
 
+                        <p className="text-xs text-gray-500">Last Ordered: {lastOrdered.status === 'ready' ? formatLastOrdered(lastOrdered.dates[item.id]) : lastOrdered.status === 'loading' ? 'Loading' : 'Unavailable'}</p>
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span className="font-mono font-bold text-[11px] bg-gray-100 dark:bg-white/5 px-2 py-0.5 rounded text-gray-700 dark:text-gray-300">
                             {isWorkflow ? proposedCode : (item.sap_item_code_raw || item.sku || proposedCode)}
@@ -1366,6 +1429,9 @@ export default function ItemCatalogue() {
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">Pool / Catalogue</th>
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">Attributes</th>
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">Weight</th>
+                  <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800" aria-sort={lastOrderedSort === 'asc' ? 'ascending' : lastOrderedSort === 'desc' ? 'descending' : 'none'}>
+                    <button type="button" disabled={lastOrdered.status !== 'ready'} onClick={() => setLastOrderedSort(value => value === 'asc' ? 'desc' : 'asc')}>Last Ordered {lastOrderedSort === 'asc' ? '↑' : lastOrderedSort === 'desc' ? '↓' : ''}</button>
+                  </th>
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">Unit Price</th>
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">RFID</th>
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">Status</th>
@@ -1378,7 +1444,7 @@ export default function ItemCatalogue() {
                 <tbody key={section.id} className="divide-y divide-gray-50 dark:divide-gray-800/50">
                   {section.name && (
                     <tr>
-                      <th scope="rowgroup" colSpan={10} className="border-y border-gray-100 bg-gray-50 p-0 text-left text-sm font-semibold text-gray-800 dark:border-gray-800 dark:bg-white/5 dark:text-gray-100">
+                      <th scope="rowgroup" colSpan={11} className="border-y border-gray-100 bg-gray-50 p-0 text-left text-sm font-semibold text-gray-800 dark:border-gray-800 dark:bg-white/5 dark:text-gray-100">
                         <SupplierGroupButton
                           name={section.name}
                           count={section.items.length}
@@ -1460,6 +1526,9 @@ export default function ItemCatalogue() {
                           {displayWeight ?? <span className="text-gray-300 dark:text-gray-700">—</span>}
                         </td>
 
+                        <td className="px-4 py-3 text-xs whitespace-nowrap text-gray-600 dark:text-gray-400">
+                          {lastOrdered.status === 'ready' ? formatLastOrdered(lastOrdered.dates[item.id]) : lastOrdered.status === 'loading' ? 'Loading' : 'Unavailable'}
+                        </td>
                         {/* Unit Price */}
                         <td className="px-4 py-3 whitespace-nowrap">
                           <SmartPriceCell item={item} />
