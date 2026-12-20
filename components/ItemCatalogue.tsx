@@ -15,7 +15,8 @@ import { buildCatalogueWorkbook } from '../utils/itemCatalogueExport.ts';
 import { dateForLastOrdered, formatLastOrdered, matchesLastOrdered, compareLastOrdered, type LastOrderedFilter } from '../utils/catalogueLastOrdered.ts';
 import { getCatalogueGroupSupplierId, groupCatalogueItems, type CatalogueSupplierLink } from '../utils/itemCatalogueSupplierGroups.ts';
 import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
-import { getSupplierOfferPrice, resolveStockPool } from '../utils/stockOffers.ts';
+import { resolveStockPool } from '../utils/stockOffers.ts';
+import { getKnownPoolPrice } from '../utils/supplierOfferPrice.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
@@ -220,6 +221,10 @@ function SmartPriceCell({ item }: { item: ItemRow }) {
       )}
     </div>
   );
+}
+
+function SupplierPriceCell({ price }: { price: number | null }) {
+  return <div className="text-xs"><span className="font-semibold">{price == null ? 'Price unavailable' : `$${price.toFixed(2)}`}</span><p className="text-gray-400 text-[10px]">{price == null ? 'No verified supplier price' : 'Supplier stock report'}</p></div>;
 }
 
 function doesItemMatchSearch(item: ItemRow, rawQuery: string): boolean {
@@ -741,6 +746,22 @@ export default function ItemCatalogue() {
       : null
   ), [filtered, isLoadingData, supplierLinks, suppliers]);
   const supplierGroups = groupBySupplier ? resolvedSupplierGroups : null;
+  const supplierPrices = useMemo(() => {
+    const prices = new Map<string, number | null>();
+    if (!resolvedSupplierGroups || supplierLinks.status !== 'ready') return prices;
+    const lookup = catalogueStockPoolLookup(filtered, supplierLinks.links, suppliers, stockSnapshots);
+    for (const group of resolvedSupplierGroups.groups) {
+      const supplierId = getCatalogueGroupSupplierId(group.id);
+      for (const item of group.items) {
+        const stock = supplierId ? lookup(item.id, supplierId) : null;
+        const price = stock && supplierId
+          ? getKnownPoolPrice(stock.pool)
+          : null;
+        prices.set(`${group.id}:${item.id}`, price);
+      }
+    }
+    return prices;
+  }, [filtered, resolvedSupplierGroups, supplierLinks, suppliers, stockSnapshots]);
   const cartonsByItemId = useMemo(() => {
     const result = new Map<string, CatalogueCarton[]>();
     if (!resolvedSupplierGroups || supplierLinks.status !== 'ready' || !stockSnapshots.length) return result;
@@ -830,11 +851,8 @@ export default function ItemCatalogue() {
         const stock = lookupPool(itemId, supplierId);
         if (!stock?.pool.mapping || !stock.pool.snapshot) return null;
         // Use only the confirmed supplier report. The catalogue price is exported separately.
-        const reportItem = { ...toItem(stock.item), supplierId: '', unitPrice: 0 };
-        const unitPrice = getSupplierOfferPrice(reportItem, supplierId, supplierDirectory, stock.mappings, snapshots);
-        const sourcePrice = stock.pool.snapshot.sellPrice ?? stock.pool.snapshot.unitPrice;
-        const known = !stock.pool.hasConflict && !stock.pool.hasPriceConflict && sourcePrice != null && Number.isFinite(Number(sourcePrice)) && Number(sourcePrice) >= 0;
-        return { cartonSize: stock.pool.cartonQty, unitPrice: known ? unitPrice : null };
+        const unitPrice = getKnownPoolPrice(stock.pool);
+        return { cartonSize: stock.pool.cartonQty, unitPrice };
       });
       XLSX.writeFile(workbook, `Item_Catalogue_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
       success('Catalogue exported successfully');
@@ -1496,7 +1514,7 @@ export default function ItemCatalogue() {
                             {attrs || displayWeight || 'Standard specs'}
                           </span>
                           <div className="shrink-0">
-                            <SmartPriceCell item={item} />
+                            {groupBySupplier ? <SupplierPriceCell price={supplierPrices.get(`${section.id}:${item.id}`) ?? null} /> : <SmartPriceCell item={item} />}
                           </div>
                         </div>
                         <div className="text-xs text-gray-600 dark:text-gray-400">
@@ -1626,7 +1644,7 @@ export default function ItemCatalogue() {
                         </td>
                         {/* Unit Price */}
                         <td className="px-4 py-3 whitespace-nowrap">
-                          <SmartPriceCell item={item} />
+                          {groupBySupplier ? <SupplierPriceCell price={supplierPrices.get(`${section.id}:${item.id}`) ?? null} /> : <SmartPriceCell item={item} />}
                         </td>
 
                         {/* RFID */}

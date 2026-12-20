@@ -34,7 +34,7 @@ import {
 } from '../utils/suppliers.ts';
 import { calculateItemRunningStock, StockBreakdown } from '../utils/reservationUtils.ts';
 import { useReservationClock } from '../hooks/useReservationClock.ts';
-import { getSupplierOfferPrice } from '../utils/stockOffers.ts';
+import { getKnownSupplierOfferPrice } from '../utils/supplierOfferPrice.ts';
 import { getSnapshotCartonSizes, getSourceSupplierSku } from '../utils/supplierCartons.ts';
 import { formatCurrency } from '../utils/taxCalculations.ts';
 import { MASTER_HIERARCHY } from '../utils/hierarchyData.ts';
@@ -55,6 +55,7 @@ export interface DirectoryRow {
   category: string;
   subCategory: string;
   unitPrice: number;
+  priceKnown: boolean;
   breakdown: StockBreakdown;
   stockStatus: 'IN_STOCK' | 'LOW_STOCK' | 'RESERVED_PRESSURE' | 'OUT_OF_STOCK';
 }
@@ -65,6 +66,7 @@ export interface SupplierOffer {
   isDefault: boolean;
   supplierSku: string;
   unitPrice: number;
+  priceKnown: boolean;
   availableStock: number;
   stockStatus: 'IN_STOCK' | 'LOW_STOCK' | 'RESERVED_PRESSURE' | 'OUT_OF_STOCK';
   row: DirectoryRow;
@@ -573,6 +575,7 @@ const SupplierStockDirectory: React.FC = () => {
 
         const classification = resolveItemClassification(item, attributeOptions);
 
+        const price = getKnownSupplierOfferPrice(item, sup.id, suppliers, mappings, stockSnapshots);
         rows.push({
           key: rowKey,
           itemId: item.id,
@@ -587,7 +590,8 @@ const SupplierStockDirectory: React.FC = () => {
           itemType: classification.itemType,
           category: classification.category,
           subCategory: classification.subCategory,
-          unitPrice: getSupplierOfferPrice(item, sup.id, suppliers, mappings, stockSnapshots),
+          unitPrice: price ?? 0,
+          priceKnown: price != null,
           breakdown,
           stockStatus
         });
@@ -596,6 +600,18 @@ const SupplierStockDirectory: React.FC = () => {
 
     // Also include supplier snapshots that didn't have an item match
     const snapshotCartons = getSnapshotCartonSizes(stockSnapshots || [], suppliers);
+    const snapshotPriceSets = new Map<string, Set<string>>();
+    const snapshotPriceKey = (row: typeof stockSnapshots[number]) => {
+      const supplier = canonicalSupMap.get(row.supplierId) || getCanonicalSupplier(row.supplierId, suppliers);
+      return JSON.stringify([supplier?.id, getSourceSupplierSku(row), row.productName, row.customerStockCode, Date.parse(row.snapshotDate)]);
+    };
+    for (const row of stockSnapshots || []) {
+      const key = snapshotPriceKey(row);
+      const prices = snapshotPriceSets.get(key) ?? new Set<string>();
+      const price = row.sellPrice ?? row.unitPrice;
+      prices.add(price == null ? 'missing' : String(Number(price)));
+      snapshotPriceSets.set(key, prices);
+    }
     [...(stockSnapshots || [])].sort((a, b) => Date.parse(b.snapshotDate) - Date.parse(a.snapshotDate)).forEach(snap => {
       const sup = canonicalSupMap.get(snap.supplierId) || getCanonicalSupplier(snap.supplierId, suppliers);
       if (!sup) return;
@@ -648,6 +664,9 @@ const SupplierStockDirectory: React.FC = () => {
         productName: snap.productName
       }, attributeOptions);
 
+      const rawPrice = snap.sellPrice ?? snap.unitPrice;
+      const priceKnown = rawPrice != null && Number.isFinite(Number(rawPrice)) && Number(rawPrice) >= 0 &&
+        (snapshotPriceSets.get(snapshotPriceKey(snap))?.size ?? 0) <= 1;
       rows.push({
         key: rowKey,
         itemId: snap.id,
@@ -662,7 +681,8 @@ const SupplierStockDirectory: React.FC = () => {
         itemType: classification.itemType,
         category: classification.category,
         subCategory: classification.subCategory,
-        unitPrice: snap.sellPrice || snap.unitPrice || 0,
+        unitPrice: priceKnown ? Number(rawPrice) : 0,
+        priceKnown,
         breakdown,
         stockStatus
       });
@@ -932,6 +952,7 @@ const SupplierStockDirectory: React.FC = () => {
         isDefault: row.isDefault,
         supplierSku: row.supplierSku,
         unitPrice: row.unitPrice,
+        priceKnown: row.priceKnown,
         availableStock: row.breakdown.availableOrderQty,
         stockStatus: row.stockStatus,
         row
@@ -985,11 +1006,11 @@ const SupplierStockDirectory: React.FC = () => {
         let max = -Infinity;
         let cheapest = '';
         allOffers.filter(o => o.availableStock > 0).forEach(o => {
-          if (o.unitPrice > 0 && o.unitPrice < min) {
+          if (o.priceKnown && o.unitPrice < min) {
             min = o.unitPrice;
             cheapest = o.supplierName;
           }
-          if (o.unitPrice > max) {
+          if (o.priceKnown && o.unitPrice > max) {
             max = o.unitPrice;
           }
         });
@@ -1155,7 +1176,7 @@ const SupplierStockDirectory: React.FC = () => {
       `• Internal SKU: ${selectedItemForRequest.internalSku}\n` +
       `• Requested Alternate Supplier: ${selectedItemForRequest.supplierName}\n` +
       `• Supplier SKU: ${selectedItemForRequest.supplierSku}\n` +
-      `• Unit Price: ${formatCurrency(selectedItemForRequest.unitPrice)}\n` +
+      `• Unit Price: ${selectedItemForRequest.priceKnown ? formatCurrency(selectedItemForRequest.unitPrice) : 'Price unavailable'}\n` +
       `• Current Available Stock: ${selectedItemForRequest.breakdown.availableOrderQty} units\n` +
       `• Delivery Site: ${siteName}\n` +
       `• Requested Quantity: ${requestQty} units\n` +
@@ -1526,7 +1547,7 @@ const SupplierStockDirectory: React.FC = () => {
 
                       {/* Unit Price */}
                       <td className="px-3 py-2.5 text-right font-mono font-bold text-primary dark:text-white text-xs">
-                        {formatCurrency(row.unitPrice)}
+                        {row.priceKnown ? formatCurrency(row.unitPrice) : 'Price unavailable'}
                       </td>
 
                       {/* Baseline SOH */}
@@ -1668,7 +1689,7 @@ const SupplierStockDirectory: React.FC = () => {
                     const defaultPrice = group.defaultOffer?.unitPrice ?? 0;
                     const hasDefault = !!group.defaultOffer;
                     const minPrice = group.minPrice;
-                    const priceDiff = hasDefault && minPrice > 0 ? defaultPrice - minPrice : 0;
+                    const priceDiff = group.defaultOffer?.priceKnown && group.cheapestSupplierName ? defaultPrice - minPrice : 0;
                     const pctDiff = hasDefault && defaultPrice > 0 ? (priceDiff / defaultPrice) * 100 : 0;
                     const isCheaper = priceDiff > 0.001;
                     const isMoreExpensive = priceDiff < -0.001;
@@ -1739,7 +1760,7 @@ const SupplierStockDirectory: React.FC = () => {
                             {group.defaultOffer ? (
                               <div>
                                 <div className="font-mono font-bold text-primary dark:text-white text-xs">
-                                  {formatCurrency(group.defaultOffer.unitPrice)}
+                                  {group.defaultOffer.priceKnown ? formatCurrency(group.defaultOffer.unitPrice) : 'Price unavailable'}
                                 </div>
                                 <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-medium mt-0.5">
                                   {group.defaultOffer.availableStock.toLocaleString()} units avail.
@@ -1752,7 +1773,7 @@ const SupplierStockDirectory: React.FC = () => {
 
                           {/* Lowest Market Offer */}
                           <td className="px-3 py-3">
-                            {minPrice > 0 ? (
+                            {group.cheapestSupplierName ? (
                               <div>
                                 <div className="font-mono font-black text-emerald-600 dark:text-emerald-400 text-xs">
                                   {formatCurrency(minPrice)}
@@ -1768,7 +1789,7 @@ const SupplierStockDirectory: React.FC = () => {
 
                           {/* Pricing Variance */}
                           <td className="px-3 py-3 text-center">
-                            {hasDefault && defaultPrice > 0 && minPrice > 0 && group.hasMatch ? (
+                            {group.defaultOffer?.priceKnown && defaultPrice > 0 && group.cheapestSupplierName && group.hasMatch ? (
                               isCheaper ? (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-300">
                                   <TrendingDown size={11} /> Save {formatCurrency(priceDiff)} ({pctDiff.toFixed(1)}%)
@@ -1836,9 +1857,9 @@ const SupplierStockDirectory: React.FC = () => {
                                   <tbody className="divide-y divide-default font-medium">
                                     {allOffers.map(offer => {
                                       const isDefault = offer.isDefault;
-                                      const delta = defaultPrice > 0 && offer.unitPrice > 0 ? offer.unitPrice - defaultPrice : 0;
+                                      const delta = group.defaultOffer?.priceKnown && offer.priceKnown ? offer.unitPrice - defaultPrice : 0;
                                       const pct = defaultPrice > 0 ? (delta / defaultPrice) * 100 : 0;
-                                      const isBestPrice = offer.availableStock > 0 && offer.unitPrice === minPrice && group.hasMatch && minPrice > 0;
+                                      const isBestPrice = offer.priceKnown && offer.availableStock > 0 && offer.unitPrice === minPrice && group.hasMatch && !!group.cheapestSupplierName;
 
                                       return (
                                         <tr
@@ -1876,7 +1897,7 @@ const SupplierStockDirectory: React.FC = () => {
                                           {/* Unit Price */}
                                           <td className="px-3 py-2.5 text-right">
                                             <div className="font-mono font-bold text-primary dark:text-white text-xs">
-                                              {offer.unitPrice > 0 ? formatCurrency(offer.unitPrice) : 'Quote on Req.'}
+                                              {offer.priceKnown ? formatCurrency(offer.unitPrice) : 'Price unavailable'}
                                               {isBestPrice && (
                                                 <span className="ml-1.5 px-1.5 py-0.2 rounded text-[9px] font-extrabold uppercase bg-emerald-100 text-emerald-800 border border-emerald-300">
                                                   Lowest
@@ -1889,7 +1910,7 @@ const SupplierStockDirectory: React.FC = () => {
                                           <td className="px-3 py-2.5 text-center">
                                             {isDefault ? (
                                               <span className="text-secondary font-mono text-[11px]">— (Baseline)</span>
-                                            ) : defaultPrice > 0 && offer.unitPrice > 0 ? (
+                                            ) : group.defaultOffer?.priceKnown && defaultPrice > 0 && offer.priceKnown ? (
                                               delta < -0.001 ? (
                                                 <span className="text-emerald-600 dark:text-emerald-400 font-bold flex items-center justify-center gap-1 text-[11px]">
                                                   <TrendingDown size={12} /> -{formatCurrency(Math.abs(delta))} ({Math.abs(pct).toFixed(1)}% cheaper)
@@ -2008,7 +2029,7 @@ const SupplierStockDirectory: React.FC = () => {
                     <div className="mt-3 pt-3 border-t border-default flex items-baseline justify-between">
                       <span className="text-xs text-secondary">Unit Price:</span>
                       <span className="text-sm font-black font-mono text-primary dark:text-white">
-                        {formatCurrency(row.unitPrice)}
+                        {row.priceKnown ? formatCurrency(row.unitPrice) : 'Price unavailable'}
                       </span>
                     </div>
 
@@ -2134,7 +2155,7 @@ const SupplierStockDirectory: React.FC = () => {
                 SKU: {selectedItemForRequest.internalSku} · Supplier: {selectedItemForRequest.supplierName}
               </div>
               <div className="text-secondary flex items-center gap-3 pt-1">
-                <span>Unit Price: <b>{formatCurrency(selectedItemForRequest.unitPrice)}</b></span>
+                <span>Unit Price: <b>{selectedItemForRequest.priceKnown ? formatCurrency(selectedItemForRequest.unitPrice) : 'Price unavailable'}</b></span>
                 <span>Stock: <b>{selectedItemForRequest.breakdown.availableOrderQty} units</b></span>
               </div>
             </div>

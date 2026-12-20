@@ -760,8 +760,14 @@ const buildSupplierInventoryRows = (
 ): ReportRow[] => {
     const cartonSizes = getSnapshotCartonSizes(snapshots, suppliersList);
     const latestMap = new Map<string, SupplierStockSnapshot>();
+    const priceSets = new Map<string, Set<string>>();
     snapshots.forEach((s) => {
         const key = `${s.supplierId}:${getSourceSupplierSku(s).trim().toUpperCase()}`;
+        const datedKey = `${key}:${Date.parse(s.snapshotDate)}`;
+        const prices = priceSets.get(datedKey) ?? new Set<string>();
+        const raw = s.sellPrice ?? s.unitPrice;
+        prices.add(raw == null ? 'missing' : String(Number(raw)));
+        priceSets.set(datedKey, prices);
         const existing = latestMap.get(key);
         if (!existing || new Date(s.snapshotDate).getTime() > new Date(existing.snapshotDate).getTime()) {
             latestMap.set(key, s);
@@ -772,7 +778,10 @@ const buildSupplierInventoryRows = (
     latestMap.forEach((snap) => {
         const supplier = suppliersList.find((s) => s.id === snap.supplierId);
         const soh = Number(snap.stockOnHand || 0);
-        const sellPrice = Number(snap.sellPrice || 0);
+        const rawPrice = snap.sellPrice ?? snap.unitPrice;
+        const datedKey = `${snap.supplierId}:${getSourceSupplierSku(snap).trim().toUpperCase()}:${Date.parse(snap.snapshotDate)}`;
+        const sellPrice = rawPrice != null && Number.isFinite(Number(rawPrice)) && Number(rawPrice) >= 0 && (priceSets.get(datedKey)?.size ?? 0) <= 1
+            ? Number(rawPrice) : null;
         data.push({
             id: snap.id,
             supplierId: snap.supplierId,
@@ -786,7 +795,7 @@ const buildSupplierInventoryRows = (
             backOrdered: Number(snap.backOrderedQty || 0),
             cartonQty: cartonSizes.get(snap.id) ?? '',
             sellPrice,
-            totalValue: soh * sellPrice,
+            totalValue: sellPrice == null ? null : soh * sellPrice,
             snapshotDate: snap.snapshotDate ? new Date(snap.snapshotDate).toLocaleDateString() : '-'
         });
     });
@@ -4461,8 +4470,8 @@ const SupplierInventoryRowView = ({ row }: { row: any }) => (
         <td className="px-5 py-3 text-center text-secondary">{numberValue(row.committed)}</td>
         <td className="px-5 py-3 text-center text-orange-500">{numberValue(row.backOrdered)}</td>
         <td className="px-5 py-3 text-center text-secondary">{typeof row.cartonQty === 'number' ? numberValue(row.cartonQty) : '—'}</td>
-        <td className="px-5 py-3 text-right font-medium">{currency(row.sellPrice)}</td>
-        <td className="px-5 py-3 text-right font-bold text-gray-900 dark:text-white">{currency(row.totalValue)}</td>
+        <td className="px-5 py-3 text-right font-medium">{row.sellPrice == null ? 'Price unavailable' : currency(row.sellPrice)}</td>
+        <td className="px-5 py-3 text-right font-bold text-gray-900 dark:text-white">{row.totalValue == null ? 'Unavailable' : currency(row.totalValue)}</td>
         <td className="px-5 py-3 text-xs text-tertiary dark:text-gray-500 whitespace-nowrap">{row.snapshotDate}</td>
     </>
 );
@@ -4538,6 +4547,7 @@ const SupplierInventoryVisual = ({ rows, chartMetric }: { rows: any[]; chartMetr
         const grouped: Record<string, number> = {};
         const keyField = chartMetric === 'SITE' ? 'productName' : 'supplier';
         rows.forEach(r => {
+            if (r.totalValue == null) return;
             const k = r[keyField] || 'Unknown';
             grouped[k] = (grouped[k] || 0) + (r.totalValue || 0);
         });
@@ -4550,7 +4560,7 @@ const SupplierInventoryVisual = ({ rows, chartMetric }: { rows: any[]; chartMetr
     return (
         <div className="p-4 md:p-6 space-y-6">
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-                <MetricCard label="Total Stock Value" value={currency(totalValue)} sub={`${activeSkus} active SKUs tracked`} icon={TrendingUp} color="bg-emerald-500" />
+                <MetricCard label="Known Stock Value" value={currency(totalValue)} sub={`${rows.filter(r => r.totalValue == null).length} SKU prices unavailable`} icon={TrendingUp} color="bg-emerald-500" />
                 <MetricCard label="Total SOH Units" value={numberValue(totalSoh)} sub="Total physical stock units" icon={Package} color="bg-sky-500" />
                 <MetricCard label="Suppliers Reporting" value={String(uniqueSuppliers)} sub="Suppliers with active stock" icon={CheckCircle2} color="bg-violet-500" />
                 <MetricCard label="Average SOH per SKU" value={numberValue(activeSkus ? Math.round(totalSoh / activeSkus) : 0)} sub="Average stock density" icon={AlertCircle} color="bg-orange-500" />
@@ -4573,7 +4583,7 @@ const SupplierInventoryVisual = ({ rows, chartMetric }: { rows: any[]; chartMetr
                 <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-[#15171e] p-4">
                     <h3 className="text-sm font-bold text-gray-950 dark:text-white mb-4">Top 5 Highest Value SKUs</h3>
                     <div className="space-y-3">
-                        {rows.sort((a, b) => b.totalValue - a.totalValue).slice(0, 5).map(r => (
+                        {rows.filter(r => r.totalValue != null).sort((a, b) => b.totalValue - a.totalValue).slice(0, 5).map(r => (
                             <div key={r.id} className="flex justify-between items-center text-xs border-b border-gray-100 dark:border-gray-800 pb-2">
                                 <div className="min-w-0">
                                     <p className="font-bold text-gray-900 dark:text-white truncate">{r.productName}</p>
