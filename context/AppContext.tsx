@@ -3353,13 +3353,15 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
       const result = await db.runAutoMapping(supplierId);
       // Immediately sync after auto-mapping for seamless updates
       await db.syncItemsFromSnapshots(supplierId);
-      const [freshItems, freshMappings] = await Promise.all([
+      const [freshItems, freshMappings, freshSnapshots] = await Promise.all([
           db.getItems(),
-          db.getMappings()
+          db.getMappings(),
+          db.getStockSnapshots()
       ]);
       setItems(freshItems);
       setMappings(freshMappings);
-      await refreshAvailability(undefined, freshMappings, freshItems);
+      setStockSnapshots(freshSnapshots);
+      await refreshAvailability(freshSnapshots, freshMappings, freshItems);
       logAction('AUTO_MAPPING_RUN', { supplierId, result });
       return result;
   };
@@ -3420,10 +3422,11 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
        for (const sup of suppliers) {
            await db.runAutoMapping(sup.id);
        }
-       const [freshItems, freshMappings] = await Promise.all([db.getItems(), db.getMappings()]);
+       const [freshItems, freshMappings, freshSnapshots] = await Promise.all([db.getItems(), db.getMappings(), db.getStockSnapshots()]);
        setItems(freshItems);
        setMappings(freshMappings);
-       await refreshAvailability(undefined, freshMappings, freshItems);
+       setStockSnapshots(freshSnapshots);
+       await refreshAvailability(freshSnapshots, freshMappings, freshItems);
        logAction('GENERATE_MAPPINGS_DEPRECATED_CALL', { message: 'Called deprecated function' });
   };
 

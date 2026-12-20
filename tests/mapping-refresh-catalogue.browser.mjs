@@ -22,6 +22,7 @@ const snapshots = [
   {id:'snap-ncc',supplier_id:'ncc-supplier',supplier_sku:'NCC-POOL',source_supplier_sku:'NCC-NATIVE',product_name:'NCC fixture one',customer_stock_code_raw:'NCC-CODE',snapshot_date:'2026-12-18T00:00:00Z',available_qty:100,stock_on_hand:100,sell_price:4,carton_qty:12,stock_type:'CUSTOM'},
   {id:'snap-host',supplier_id:'host-supplier',supplier_sku:'HOST-SAME',source_supplier_sku:'HOST-NATIVE-A',product_name:'HOST Fixture One',customer_stock_code_raw:'HOST-A',snapshot_date:'2026-12-18T00:00:00Z',available_qty:100,stock_on_hand:100,sell_price:5,carton_qty:24},
 ];
+let autoMapStarted = false;
 const allocations = [{supplierId:'ncc-supplier',status:'APPROVED_PENDING_CONCUR',concurRequestNumber:'PR-FIXTURE',lines:[{itemId:'ncc-item-b',quantityOrdered:30,quantityReceived:0}]}];
 const writes = [];
 const headers = {'Access-Control-Allow-Origin':app,'Access-Control-Allow-Headers':'authorization, apikey, content-type, prefer, x-client-info, accept-profile, range, range-unit','Access-Control-Allow-Methods':'GET, OPTIONS, POST, HEAD'};
@@ -55,7 +56,10 @@ try {
     if (table==='items') data=items;
     if (table==='sites') data=[{id:'site-test',name:'Fixture Site',active_flag:true}];
     if (table==='suppliers') data=suppliers;
-    if (table==='stock_snapshots') data=snapshots;
+    if (table==='stock_snapshots') {
+      if (url.searchParams.get('supplier_id')==='eq.ncc-supplier' && url.searchParams.get('select')==='*') autoMapStarted = true;
+      data = snapshots.map(row => row.id==='snap-ncc' && !autoMapStarted ? {...row,available_qty:60,stock_on_hand:60} : row);
+    }
     if (table==='supplier_product_map') {
       if (select==='product_id,supplier_sku') data=[]; // no simulated item writes
       else if (url.searchParams.has('id')) data=[];
@@ -67,7 +71,7 @@ try {
   const errors=[]; page.on('pageerror',error=>errors.push(error.message));
   await page.goto(`${app}/tests/fixtures/stock-context.html`);
   const output=page.getByTestId('state');
-  await expect.poll(async()=>JSON.parse(await output.textContent()).stock).toBe(70);
+  await expect.poll(async()=>JSON.parse(await output.textContent()).stock).toBe(30);
   await page.getByRole('button',{name:'Run auto mapping'}).click();
   await expect.poll(async()=>JSON.parse(await output.textContent()).result).toBe('complete');
   const state=JSON.parse(await output.textContent());
@@ -99,5 +103,5 @@ try {
   assert.equal(rows[0]['Unit Price'],undefined);
   assert.deepEqual(errors,[]);
   assert.ok(writes.every(w=>['/rest/v1/product_availability','/rest/v1/system_audit_logs','/rest/v1/users','/rest/v1/supplier_product_map'].includes(w.path)));
-  console.log('PASS real AppContext auto-map refresh retains NCC sibling hold and same-SKU mappings; actual filtered catalogue and XLSX hold missing HOST sibling source; fixture traffic only');
+  console.log('PASS real AppContext auto-map refresh uses fresh NCC stock, retains sibling hold and same-SKU mappings; actual filtered catalogue and XLSX hold missing HOST sibling source; fixture traffic only');
 } finally { await browser.close(); }
