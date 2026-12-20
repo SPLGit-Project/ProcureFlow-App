@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabaseClient.ts';
+import { readAllSupplierMappings } from '../utils/supplierMappingPagination.ts';
 import { User, PORequest, Supplier, Item, Site, WorkflowStep, NotificationRule, RoleDefinition, SupplierCatalogItem, SupplierStockSnapshot, ApprovalEvent, POLineItem, DeliveryHeader, DeliveryLineItem, SupplierProductMap, ProductAvailability, AppNotification, AttributeOption, SystemAuditLog, PermissionId, FeatureFlags, MarginThresholds, SupplierContact, EmailIngestionQueueItem, LinenBudgetRecord, EomMonthlyOverride, LifecycleTriggersConfig, DEFAULT_LIFECYCLE_TRIGGERS } from '../types.ts';
 import { normalizeItemCode } from '../utils/normalization.ts';
 import { buildItemSpecsWithPriceOptions, getDefaultItemPriceOption, normalizeItemPriceOptions } from '../utils/itemPricing.ts';
@@ -545,8 +546,8 @@ export const db = {
     },
 
     getMappings: async (): Promise<SupplierProductMap[]> => {
-        const { data, error } = await supabase.from('supplier_product_map').select('*');
-        if (error) throw error;
+        const data = await readAllSupplierMappings<DbSupplierProductMapRow>((from, to) =>
+            supabase.from('supplier_product_map').select('*').order('id').range(from, to));
         return data.map((m: DbSupplierProductMapRow & { item?: { sku: string; name: string }; supplier?: { name: string } }) => ({
              id: m.id,
              supplierId: m.supplier_id,

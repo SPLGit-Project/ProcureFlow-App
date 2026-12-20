@@ -1,6 +1,6 @@
 import { useReservationClock } from '../hooks/useReservationClock.ts';
 import { getSupplierOfferPrice } from '../utils/stockOffers.ts';
-import { getSnapshotCartonSizes, getSourceSupplierSku } from '../utils/supplierCartons.ts';
+import { getSnapshotCartonSizes, getSourceSupplierSku, getMappedSkuCartonSizes } from '../utils/supplierCartons.ts';
 import { getCanonicalSupplier } from '../utils/suppliers.ts';
 import React, { useEffect, useMemo, useState, useRef, Fragment, type ComponentType } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -897,8 +897,10 @@ const buildStockReservationRows = (
 const buildSupplierItemMappingRows = (
     mappingsList: any[],
     itemsList: any[],
-    suppliersList: any[]
+    suppliersList: any[],
+    snapshots: SupplierStockSnapshot[]
 ): ReportRow[] => {
+    const cartonFor = getMappedSkuCartonSizes(snapshots, suppliersList);
     return mappingsList.map((m) => {
         const supplier = suppliersList.find((s) => s.id === m.supplierId);
         const item = itemsList.find((i) => i.id === m.productId);
@@ -907,6 +909,7 @@ const buildSupplierItemMappingRows = (
             supplierId: m.supplierId,
             supplier: supplier ? supplier.name : 'Unknown Supplier',
             supplierSku: m.supplierSku,
+            cartonQty: cartonFor(m.supplierId, m.supplierSku) ?? '',
             supplierCustomerCode: m.supplierCustomerStockCode || '',
             internalSku: item ? item.sku : '-',
             internalName: item ? item.name : 'Unmapped',
@@ -925,6 +928,7 @@ const buildSupplierPriceVarianceRows = (
     itemsList: any[],
     suppliersList: any[]
 ): ReportRow[] => {
+    const cartonFor = getMappedSkuCartonSizes(snapshots, suppliersList);
     const latestMap = new Map<string, any>();
     snapshots.forEach((s) => {
         const existing = latestMap.get(`${s.supplierId}:${s.supplierSku}`);
@@ -957,6 +961,7 @@ const buildSupplierPriceVarianceRows = (
                 supplierId: m.supplierId,
                 supplier: supplier ? supplier.name : 'Unknown Supplier',
                 supplierSku: m.supplierSku,
+                cartonQty: cartonFor(m.supplierId, m.supplierSku) ?? '',
                 internalSku: item.sku,
                 internalName: item.name,
                 supplierPrice,
@@ -1210,6 +1215,7 @@ const getCsvColumns = (report: ReportType, data: ReportRow[]): CsvColumn[] => {
         return [
             { key: 'supplier', label: 'Supplier' },
             { key: 'supplierSku', label: 'Supplier SKU' },
+            { key: 'cartonQty', label: 'Carton Size' },
             { key: 'supplierCustomerCode', label: 'Customer Code Ref' },
             { key: 'internalSku', label: 'Mapped Internal SKU' },
             { key: 'internalName', label: 'Mapped Item Name' },
@@ -1224,6 +1230,7 @@ const getCsvColumns = (report: ReportType, data: ReportRow[]): CsvColumn[] => {
         return [
             { key: 'supplier', label: 'Supplier' },
             { key: 'supplierSku', label: 'Supplier SKU' },
+            { key: 'cartonQty', label: 'Carton Size' },
             { key: 'internalSku', label: 'Internal SKU' },
             { key: 'internalName', label: 'Mapped Name' },
             { key: 'supplierPrice', label: 'Supplier Price' },
@@ -1840,7 +1847,7 @@ const ReportingView = () => {
             } else if (activeReport === 'SUPPLIER_INVENTORY') {
                 data = buildSupplierInventoryRows(stockSnapshots, suppliers);
             } else if (activeReport === 'SUPPLIER_ITEM_MAPPING') {
-                data = buildSupplierItemMappingRows(mappings, items, suppliers);
+                data = buildSupplierItemMappingRows(mappings, items, suppliers, stockSnapshots);
             } else if (activeReport === 'SUPPLIER_PRICE_VARIANCE') {
                 data = buildSupplierPriceVarianceRows(mappings, stockSnapshots, items, suppliers);
             } else if (activeReport === 'EOM_BUDGET_RECONCILIATION') {
@@ -3923,6 +3930,7 @@ const ReportTable = ({ activeReport, rows }: { activeReport: ReportType; rows: R
                 {activeReport === 'SUPPLIER_ITEM_MAPPING' && (
                     <>
                         <th className="px-5 py-4">Supplier / SKU</th>
+                        <th className="px-5 py-4 text-center">Carton Size</th>
                         <th className="px-5 py-4">Cust Stock Code</th>
                         <th className="px-5 py-4">Mapped Internal SKU</th>
                         <th className="px-5 py-4">Mapped Item Name</th>
@@ -3936,6 +3944,7 @@ const ReportTable = ({ activeReport, rows }: { activeReport: ReportType; rows: R
                 {activeReport === 'SUPPLIER_PRICE_VARIANCE' && (
                     <>
                         <th className="px-5 py-4">Supplier / SKU</th>
+                        <th className="px-5 py-4 text-center">Carton Size</th>
                         <th className="px-5 py-4">Mapped Item</th>
                         <th className="px-5 py-4 text-right">Supplier Price</th>
                         <th className="px-5 py-4 text-right">Catalog Price</th>
@@ -4464,6 +4473,7 @@ const SupplierItemMappingRowView = ({ row }: { row: any }) => (
             <div className="font-bold text-gray-900 dark:text-white">{row.supplier}</div>
             <div className="text-xs text-tertiary dark:text-gray-500 font-mono">{row.supplierSku}</div>
         </td>
+        <td className="px-5 py-3 text-center text-secondary">{typeof row.cartonQty === 'number' ? numberValue(row.cartonQty) : '—'}</td>
         <td className="px-5 py-3 text-secondary dark:text-gray-300 font-mono">{row.supplierCustomerCode || '-'}</td>
         <td className="px-5 py-3 text-secondary dark:text-gray-300 font-mono">{row.internalSku || '-'}</td>
         <td className="px-5 py-3 text-secondary dark:text-gray-300 max-w-[240px] truncate" title={row.internalName}>{row.internalName || '-'}</td>
@@ -4497,6 +4507,7 @@ const SupplierPriceVarianceRowView = ({ row }: { row: any }) => (
             <div className="font-bold text-gray-900 dark:text-white">{row.supplier}</div>
             <div className="text-xs text-tertiary dark:text-gray-500 font-mono">{row.supplierSku}</div>
         </td>
+        <td className="px-5 py-3 text-center text-secondary">{typeof row.cartonQty === 'number' ? numberValue(row.cartonQty) : '—'}</td>
         <td className="px-5 py-3">
             <div className="font-medium text-gray-900 dark:text-white max-w-[240px] truncate" title={row.internalName}>{row.internalName}</div>
             <div className="text-xs text-tertiary dark:text-gray-500 font-mono">Catalog: {row.internalSku}</div>

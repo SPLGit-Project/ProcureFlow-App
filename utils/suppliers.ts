@@ -1,4 +1,4 @@
-import { Supplier, SupplierContact } from '../types.ts';
+import type { Supplier, SupplierContact } from '../types.ts';
 
 const LEGAL_SUFFIXES = /\b(pty|ltd|limited|proprietary|p\s*l|pl|australia|australian)\b/g;
 
@@ -198,4 +198,3 @@ export const getCanonicalSupplierMap = (suppliers: Supplier[]): Map<string, Supp
 
   return map;
 };
-
