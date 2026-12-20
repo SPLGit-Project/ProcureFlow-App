@@ -709,6 +709,15 @@ export const db = {
         })) as PORequest[];
     },
 
+    getCatalogueLastOrdered: async (siteIds: string[], signal: AbortSignal): Promise<Record<string, string>> => {
+        if (siteIds.length === 0) return {};
+        const { data, error } = await supabase
+            .rpc('get_catalogue_last_ordered', { p_site_ids: siteIds })
+            .abortSignal(signal);
+        if (error) throw error;
+        return data ?? {};
+    },
+
     getRequestApprovalRoutes: async (siteIds: string[], signal: AbortSignal): Promise<RequestApprovalRoute[]> => {
         if (siteIds.length === 0) return [];
         const { data, error } = await supabase.from('site_approval_workflows')
