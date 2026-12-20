@@ -32,7 +32,10 @@ export const normalizeItemPriceOptions = (item?: Partial<Item> | null): ItemPric
             label: toSafeLabel(opt?.label, `Option ${index + 1}`),
             price: toSafeNumber(opt?.price, 0),
             isDefault: Boolean(opt?.isDefault),
-            activeFlag: opt?.activeFlag !== false
+            activeFlag: opt?.activeFlag !== false,
+            provenance: (['generated', 'explicit', 'legacy_unverified'] as const).includes(opt?.provenance as any)
+                ? opt.provenance
+                : opt?.id === 'standard' && opt?.label === 'Standard' ? 'legacy_unverified' as const : 'explicit' as const,
         }))
         .filter(opt => opt.activeFlag !== false);
 
@@ -42,7 +45,8 @@ export const normalizeItemPriceOptions = (item?: Partial<Item> | null): ItemPric
             label: 'Standard',
             price: toSafeNumber(item?.unitPrice, 0),
             isDefault: true,
-            activeFlag: true
+            activeFlag: true,
+            provenance: 'generated'
         }];
     }
 
@@ -93,10 +97,12 @@ export function getSupplierItemPriceOptions(
         : [];
     const extras = normalizeItemPriceOptions(item)
         .filter(option => option.id !== current.id && stored.length > 0 &&
-            !(option.id === 'standard' && option.label === 'Standard' && option.price === item.unitPrice))
+            option.provenance !== 'generated')
         .map(option => ({
             ...option,
-            label: item.supplierId
+            label: option.provenance === 'legacy_unverified'
+                ? `Legacy price needs review: ${option.label}`
+                : item.supplierId
                 ? `Additional app price: ${option.label}`
                 : `Additional app price, supplier unspecified: ${option.label}`,
             isDefault: false,

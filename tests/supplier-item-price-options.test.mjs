@@ -55,3 +55,45 @@ test('an explicitly named app default remains selectable after a supplier price 
   ]);
   assert.match(options[1].label, /Additional app price: Contract VIP/);
 });
+
+test('a legacy Standard of unknown provenance is held for review after a master price update', () => {
+  const options = getSupplierItemPriceOptions({
+    ...item, unitPrice: 20,
+    specs: { priceOptions: [
+      { id: 'standard', label: 'Standard', price: 10, isDefault: true },
+      { id: 'price-123', label: 'Contract', price: 8 },
+    ] },
+  }, new Set(['supplier-a']), 20, true);
+  assert.deepEqual(options.map(({id, price}) => [id, price]), [
+    ['supplier-current', 20], ['standard', 10], ['price-123', 8],
+  ]);
+  assert.equal(options[1].provenance, 'legacy_unverified');
+  assert.match(options[1].label, /Legacy price needs review/);
+});
+
+test('an explicitly renamed generated default remains a selectable app option', () => {
+  const options = getSupplierItemPriceOptions({
+    ...item, unitPrice: 20,
+    specs: { priceOptions: [{ id: 'standard', label: 'VIP rate', price: 10, isDefault: true }] },
+  }, new Set(['supplier-a']), 20, true);
+  assert.deepEqual(options.map(({id, price}) => [id, price]), [
+    ['supplier-current', 20], ['standard', 10],
+  ]);
+});
+
+test('a marked generated default stays hidden even if the supplier price changes', () => {
+  const options = getSupplierItemPriceOptions({
+    ...item, unitPrice: 20,
+    specs: { priceOptions: [{ id: 'standard', label: 'Standard', price: 10, isDefault: true, provenance: 'generated' }] },
+  }, new Set(['supplier-a']), 20, true);
+  assert.deepEqual(options.map(({id}) => id), ['supplier-current']);
+});
+
+test('a marked explicit Standard is selectable after the supplier price changes', () => {
+  const options = getSupplierItemPriceOptions({
+    ...item, unitPrice: 20,
+    specs: { priceOptions: [{ id: 'standard', label: 'Standard', price: 10, isDefault: true, provenance: 'explicit' }] },
+  }, new Set(['supplier-a']), 20, true);
+  assert.deepEqual(options.map(({id}) => id), ['supplier-current', 'standard']);
+  assert.match(options[1].label, /Additional app price/);
+});

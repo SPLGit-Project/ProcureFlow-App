@@ -218,6 +218,7 @@ export interface ItemPriceOption {
   price: number;
   isDefault?: boolean;
   activeFlag?: boolean;
+  provenance?: 'generated' | 'explicit' | 'legacy_unverified';
 }
 
 export interface Item {

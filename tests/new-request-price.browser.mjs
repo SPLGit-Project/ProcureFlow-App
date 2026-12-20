@@ -150,6 +150,23 @@ try {
   await expect(page.getByText('Relay Sheet').first()).toBeVisible();
   await expect(add).toHaveCount(0);
   await expect(page.getByText('$0.00',{exact:true}).first()).toBeVisible();
+
+  // Historical Standard has unknown provenance, so it is held for review
+  // rather than silently offered as a $10 variation after ingestion.
+  await page.evaluate(() => localStorage.clear());
+  items[0].unit_price = 20;
+  items[0].specs.priceOptions = [
+    {id:'standard', label:'Standard', price:10, isDefault:true},
+    {id:'special', label:'Special', price:3.25},
+  ];
+  secondPage[0].sell_price = 20;
+  await page.goto(`${app}/create?supplierId=${alpha}&addItemId=item-sheet&qty=7`);
+  await expect(page.getByText('$140.00',{exact:true}).first()).toBeVisible();
+  await page.locator('div.group').filter({hasText:'Relay Sheet'}).first().click();
+  await expect(priceInputs().nth(0)).toHaveValue('20');
+  await expect(page.getByRole('option',{name:/Additional app price: Standard/})).toHaveCount(0);
+  await expect(page.getByRole('option',{name:/Legacy price needs review: Standard/})).toBeDisabled();
+  await expect(page.getByRole('option',{name:/Additional app price: Special/})).toHaveCount(1);
   assert.deepEqual(pageErrors,[]);
   assert.ok(deniedWrites.every(x=>x.path === '/rest/v1/users'));
   console.log('PASS missing vs zero, qty, option isolation, custom prices; no requests submitted');

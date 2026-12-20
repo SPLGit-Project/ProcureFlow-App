@@ -18,7 +18,7 @@ const alpha = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const alphaAlias = 'aaaabb88-6677-4aaa-8aaa-aaaaaaaaaaaa';
 const beta = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const items = [
-  { id: 'item-sheet', name: 'Relay Sheet', sku: 'SPL-SHEET', supplier_id: alpha, category: 'Sheeting', item_pool: 'Rental', item_catalog: 'Fixture', item_type: 'Fixture', upq: 9, uom: 'Each', description: 'Relay Sheet', unit_price: 99, default_order_multiple: 5, active_flag: true, specs: {priceOptions:[{id:'default',label:'Standard',price:99,isDefault:true},{id:'special',label:'Special',price:3.25}]}  },
+  { id: 'item-sheet', name: 'Relay Sheet', sku: 'SPL-SHEET', supplier_id: alpha, category: 'Sheeting', item_pool: 'Rental', item_catalog: 'Fixture', item_type: 'Fixture', upq: 9, uom: 'Each', description: 'Relay Sheet', unit_price: 99, default_order_multiple: 5, active_flag: true, specs: {priceOptions:[{id:'standard',label:'Standard',price:99,isDefault:true},{id:'special',label:'Special',price:3.25}]}  },
   { id: 'item-pillow', name: 'Control Pillow', sku: 'SPL-PILLOW', supplier_id: beta, category: 'Pillows', upq: 55, active_flag: true },
   { id: 'item-towel', name: 'Unassigned Towel', sku: 'SPL-TOWEL', supplier_id: null, category: 'Towels', upq: 57, active_flag: true },
 ];
@@ -134,6 +134,7 @@ try {
   assert.equal(items[0].unit_price, 12.5);
   assert.equal(patches[0].supplier_id, alpha);
   assert.equal(patches[0].specs.priceOptions.find(x => x.id === 'special').price, 3.25);
+  assert.equal(patches[0].specs.priceOptions.find(x => x.id === 'standard').provenance, 'legacy_unverified');
   await page.getByTitle('Edit item').locator('visible=true').first().click();
   await page.getByRole('button',{name:'Next Step'}).click();
   await page.getByRole('button',{name:'Next Step'}).click();
@@ -144,6 +145,17 @@ try {
   await expect.poll(() => patches.length).toBe(2);
   assert.equal(patches[1].unit_price, 19.75);
   assert.equal(patches[1].specs.priceOptions.find(x => x.id === 'special').price, 3.25);
+  assert.equal(patches[1].specs.priceOptions.find(x => x.id === 'standard').provenance, 'legacy_unverified');
+  await page.getByTitle('Edit item').locator('visible=true').first().click();
+  await page.getByRole('button',{name:'Next Step'}).click();
+  await page.getByRole('button',{name:'Next Step'}).click();
+  await expect(page.getByText(/legacy Standard price needs review/i)).toBeVisible();
+  await page.locator('input[type=number]').nth(2).fill('21.50');
+  for (let i=0;i<3;i++) await page.getByRole('button',{name:'Next Step'}).click();
+  await page.getByRole('button',{name:'Save Changes'}).click();
+  await expect.poll(() => patches.length).toBe(3);
+  assert.equal(patches[2].specs.priceOptions.find(x => x.id === 'standard').provenance, 'explicit');
+  assert.equal(patches[2].specs.priceOptions.find(x => x.id === 'standard').price, 21.5);
   console.log('PASS ordinary edit preserves concurrently updated supplier unit price');
 } finally { await browser.close(); }
 

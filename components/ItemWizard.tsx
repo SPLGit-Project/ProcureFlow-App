@@ -141,14 +141,15 @@ export const ItemWizard: React.FC<ItemWizardProps> = ({
                 label: `Option ${current.length + 1}`,
                 price: current[0]?.price || 0,
                 isDefault: false,
-                activeFlag: true
+                activeFlag: true,
+                provenance: 'explicit'
             }
         ]);
     };
 
     const handleUpdatePriceOption = (id: string, updates: Partial<ItemPriceOption>) => {
         applyPriceOptions((current) =>
-            current.map(opt => opt.id === id ? { ...opt, ...updates } : opt)
+            current.map(opt => opt.id === id ? { ...opt, ...updates, provenance: 'explicit' } : opt)
         );
     };
 
@@ -597,6 +598,9 @@ export const ItemWizard: React.FC<ItemWizardProps> = ({
                                             </div>
                                         ))}
                                     </div>
+                                    {priceOptions.some(option => option.provenance === 'legacy_unverified') && (
+                                        <p className="text-xs text-amber-700 dark:text-amber-300">The legacy Standard price needs review before it can be selected as an additional price. Edit its price or label above to confirm it.</p>
+                                    )}
                                 </div>
                             </div>
                         )}

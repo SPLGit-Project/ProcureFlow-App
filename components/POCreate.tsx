@@ -1569,7 +1569,7 @@ const POCreate = () => {
                                     }}
                                 >
                                     {modalPriceOptions.map(option => (
-                                        <option key={option.id} value={option.id}>
+                                        <option key={option.id} value={option.id} disabled={option.provenance === 'legacy_unverified'}>
                                             {option.label}{option.id === 'supplier-current' && !selectedDetailItem.priceKnown ? '' : ` - $${option.price.toFixed(2)}`}
                                         </option>
                                     ))}
