@@ -19,6 +19,11 @@ on:
         type: boolean
         required: false
         default: false
+      source_plan_only:
+        description: Validate only the linked supplier-source migration plan without applying or deploying
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +34,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.plan_only == true)
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && (inputs.plan_only == true || inputs.source_plan_only == true))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -77,16 +82,22 @@ jobs:
           source_change=false
           source_base_changed=false
           source_review_changed=false
+          source_guard_change=false
           source_only=true
           while IFS= read -r path; do
             case "$path" in
               supabase/functions/download-supplier-source-report/*) source_change=true; source_base_changed=true ;;
               supabase/functions/review-supplier-source-report/*) source_change=true; source_review_changed=true ;;
               supabase/migrations/20261218024200_supplier_source_reports.sql|supabase/migrations/20261218030000_atomic_supplier_source_review.sql) source_change=true ;;
-              .github/workflows/deploy-supabase.yml|scripts/check_source_migration_plan.mjs|tests/deployment/source-migration-guard.test.mjs) ;;
+              scripts/check_source_migration_plan.mjs|tests/deployment/source-migration-guard.test.mjs) source_guard_change=true ;;
+              .github/workflows/deploy-supabase.yml) ;;
               *) source_only=false ;;
             esac
           done <<< "$changed_paths"
+          if [[ "$source_guard_change" == true && "$source_change" != true ]]; then
+            echo "::error::Source guard changes must be released with supplier-source changes; generic deployment is prohibited."
+            exit 1
+          fi
           if [[ "$source_change" == true ]]; then
             if [[ "$source_only" != true ]]; then
               echo "::error::Release supplier-source changes separately from other Supabase changes."
@@ -142,11 +153,11 @@ jobs:
 
       # Never repair remote history or replay archived SQL during deployment.
       - name: Preview pending migrations
-        if: steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
+        if: steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true' && inputs.source_plan_only != true
         run: supabase db push --linked --dry-run --skip-vault
 
       - name: Guard source-only migration plan
-        if: steps.scope.outputs.source_reports_only == 'true'
+        if: steps.scope.outputs.source_reports_only == 'true' || inputs.source_plan_only == true
         run: |
           plan=$(mktemp)
           diagnostics=$(mktemp)
@@ -155,11 +166,11 @@ jobs:
           node scripts/check_source_migration_plan.mjs "$plan" "$diagnostics"
 
       - name: Apply pending migrations
-        if: inputs.plan_only != true && steps.scope.outputs.requester_email_only != 'true'
+        if: inputs.plan_only != true && inputs.source_plan_only != true && steps.scope.outputs.requester_email_only != 'true'
         run: supabase db push --linked --skip-vault --yes
 
       - name: Set Azure AD service principal secrets on edge function
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
+        if: inputs.plan_only != true && inputs.source_plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -173,7 +184,7 @@ jobs:
             --project-ref "$SUPABASE_PROJECT_REF"
 
       - name: Deploy azure-db-proxy edge function
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
+        if: inputs.plan_only != true && inputs.source_plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
         run: |
           supabase functions deploy azure-db-proxy \
             --project-ref "$SUPABASE_PROJECT_REF" \
@@ -181,14 +192,14 @@ jobs:
             --import-map supabase/functions/import_map.json
 
       - name: Verify edge function authentication
-        if: inputs.plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
+        if: inputs.plan_only != true && inputs.source_plan_only != true && steps.scope.outputs.escalation_only != 'true' && steps.scope.outputs.requester_email_only != 'true' && steps.scope.outputs.source_reports_only != 'true'
         run: |
           status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             "https://${SUPABASE_PROJECT_REF}.supabase.co/functions/v1/azure-db-proxy")
           test "$status" = "401" || { echo "Expected anonymous request to return 401; got $status"; exit 1; }
 
       - name: Deploy the notification email edge function
-        if: steps.scope.outputs.requester_email_only == 'true'
+        if: inputs.plan_only != true && inputs.source_plan_only != true && steps.scope.outputs.requester_email_only == 'true'
         run: |
           node --test tests/requester-approval-mail-edge.test.mjs
           supabase functions deploy send-notification-email \
@@ -197,7 +208,7 @@ jobs:
             --no-verify-jwt
 
       - name: Deploy the supplier source download function
-        if: inputs.plan_only != true && steps.scope.outputs.source_reports_only == 'true' && steps.scope.outputs.source_base_changed == 'true'
+        if: inputs.plan_only != true && inputs.source_plan_only != true && steps.scope.outputs.source_reports_only == 'true' && steps.scope.outputs.source_base_changed == 'true'
         run: |
           supabase functions deploy download-supplier-source-report \
             --project-ref "$SUPABASE_PROJECT_REF" \
@@ -205,7 +216,7 @@ jobs:
             --no-verify-jwt
 
       - name: Deploy the supplier source review function
-        if: inputs.plan_only != true && steps.scope.outputs.source_reports_only == 'true' && steps.scope.outputs.source_review_changed == 'true'
+        if: inputs.plan_only != true && inputs.source_plan_only != true && steps.scope.outputs.source_reports_only == 'true' && steps.scope.outputs.source_review_changed == 'true'
         run: |
           supabase functions deploy review-supplier-source-report \
             --project-ref "$SUPABASE_PROJECT_REF" \
