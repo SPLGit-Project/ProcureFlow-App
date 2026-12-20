@@ -442,6 +442,7 @@ const POCreate = () => {
     hasHandledUrlItemRef.current = true;
     if (!matchedCatalogItem.priceKnown) {
         openItemDetail(matchedCatalogItem);
+        setModalQuantity(Math.max(1, isNaN(urlQty) ? 1 : urlQty));
         return;
     }
     const upq = matchedCatalogItem.cartonQty || (matchedCatalogItem as any).upq || 1;
