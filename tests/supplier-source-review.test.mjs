@@ -58,17 +58,13 @@ test('inspection returns the exact file without registering it', async () => {
   assert.deepEqual(new Uint8Array(await result.response.arrayBuffer()), bytes);
   assert.equal(result.writes.length, 0);
 });
-test('publication records the actual administrator and reviewed bytes', async () => {
-  const result = await request({ action: 'publish' });
-  assert.equal(result.response.status, 200); assert.equal(result.writes.length, 1);
-  assert.equal(result.writes[0].reviewed_by, 'fixture-user'); assert.equal(result.writes[0].content_sha256, sha);
-  assert.equal(result.writes[0].id, report); assert.equal(result.writes[0].supplier_id, supplier);
-});
-test('changed files or duplicate publication are not registered', async () => {
-  const changed = await request({ action: 'publish', changed: true });
-  assert.equal(changed.response.status, 409); assert.equal(changed.writes.length, 0);
-  const duplicate = await request({ action: 'publish', duplicate: true });
-  assert.equal(duplicate.response.status, 409);
+test('publication is paused before accessing storage or registering', async () => {
+  for (const options of [{}, { changed: true }, { duplicate: true }]) {
+    const result = await request({ ...options, action: 'publish' });
+    assert.equal(result.response.status, 503);
+    assert.equal(result.downloads, 0);
+    assert.equal(result.writes.length, 0);
+  }
 });
 test('candidate list excludes mail and storage paths', async () => {
   const result = await request({ action: 'list' });
