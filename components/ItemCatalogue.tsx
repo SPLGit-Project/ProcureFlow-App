@@ -14,7 +14,7 @@ import { generateItemCode } from '../utils/itemNameGenerator';
 import { buildCatalogueWorkbook } from '../utils/itemCatalogueExport.ts';
 import { getCatalogueGroupSupplierId, groupCatalogueItems, type CatalogueSupplierLink } from '../utils/itemCatalogueSupplierGroups.ts';
 import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
-import { resolveStockPool } from '../utils/stockOffers.ts';
+import { getSupplierOfferPrice, resolveStockPool } from '../utils/stockOffers.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
@@ -72,7 +72,7 @@ const EXPORT_COLUMNS: { key: keyof ItemRow; label: string }[] = [
   { key: 'sap_item_code_raw', label: 'SAP Code' },
   { key: 'uom', label: 'UOM' },
   { key: 'upq', label: 'UPQ' },
-  { key: 'unit_price', label: 'Unit Price' },
+  { key: 'unit_price', label: 'Catalogue Unit Price' },
   { key: 'min_level', label: 'Min Level' },
   { key: 'max_level', label: 'Max Level' },
 ];
@@ -339,7 +339,7 @@ async function loadConfirmedSupplierLinks(signal: AbortSignal): Promise<Catalogu
   return links;
 }
 
-function catalogueCartonLookup(
+function catalogueStockPoolLookup(
   items: ItemRow[], links: CatalogueSupplierMapping[], suppliers: Supplier[], snapshots: SupplierStockSnapshot[],
 ) {
   const itemsById = new Map(items.map(item => [item.id, item]));
@@ -368,10 +368,10 @@ function catalogueCartonLookup(
     mappingsByItem.set(item.id, mappings);
   }
   return (itemId: string, supplierId: string) => {
+    const item = itemsById.get(itemId);
     const mappings = mappingsByItem.get(itemId);
-    return mappings?.length && snapshots.length
-      ? resolveStockPool(itemId, supplierId, suppliers, mappings, snapshots, itemsById.get(itemId)).cartonQty
-      : null;
+    if (!item || !mappings?.length || !snapshots.length) return null;
+    return { item, mappings, pool: resolveStockPool(itemId, supplierId, suppliers, mappings, snapshots, item) };
   };
 }
 
@@ -580,12 +580,20 @@ export default function ItemCatalogue() {
         from += step;
       }
 
-      const { data: workflowData, error: workflowErr } = await supabase
-        .from('item_requests')
-        .select('resulting_item_id')
-        .not('resulting_item_id', 'is', null);
-
-      if (workflowErr) throw workflowErr;
+      const workflowData: { resulting_item_id: string }[] = [];
+      let workflowOffset = 0;
+      while (true) {
+        const { data, error } = await supabase
+          .from('item_requests')
+          .select('id, resulting_item_id')
+          .not('resulting_item_id', 'is', null)
+          .order('id')
+          .range(workflowOffset, workflowOffset + 999);
+        if (error) throw error;
+        workflowData.push(...(data ?? []));
+        if (!data || data.length < 1000) break;
+        workflowOffset += 1000;
+      }
 
       setItems(allItems as unknown as ItemRow[]);
       setWorkflowItemIds(
@@ -712,7 +720,7 @@ export default function ItemCatalogue() {
   const cartonsByItemId = useMemo(() => {
     const result = new Map<string, CatalogueCarton[]>();
     if (!resolvedSupplierGroups || supplierLinks.status !== 'ready' || !stockSnapshots.length) return result;
-    const cartonSizeFor = catalogueCartonLookup(filtered, supplierLinks.links, suppliers, stockSnapshots);
+    const lookupPool = catalogueStockPoolLookup(filtered, supplierLinks.links, suppliers, stockSnapshots);
     for (const group of resolvedSupplierGroups.groups) {
       const supplierId = getCatalogueGroupSupplierId(group.id);
       for (const item of group.items) {
@@ -720,7 +728,7 @@ export default function ItemCatalogue() {
         cartons.push({
           groupId: group.id,
           supplier: group.name,
-          size: supplierId ? cartonSizeFor(item.id, supplierId) : null,
+          size: supplierId ? lookupPool(item.id, supplierId)?.pool.cartonQty ?? null : null,
         });
         result.set(item.id, cartons);
       }
@@ -768,10 +776,12 @@ export default function ItemCatalogue() {
     setIsExporting(true);
 
     try {
-      const links = filtered.length ? await loadConfirmedSupplierLinks(controller.signal) : [];
-      if (controller.signal.aborted) return;
-      // The app's initial catalogue load can fall back to an empty supplier directory.
-      const supplierDirectory = filtered.length && !suppliers.length ? await db.getSuppliers() : suppliers;
+      // Export only after the full supplier, mapping and snapshot reads complete.
+      const [links, supplierDirectory, snapshots] = await Promise.all([
+        filtered.length ? loadConfirmedSupplierLinks(controller.signal) : [],
+        filtered.length ? db.getSuppliers() : [],
+        filtered.length ? db.getStockSnapshots() : [],
+      ]);
       if (controller.signal.aborted) return;
 
       const data = filtered.map(item => {
@@ -787,8 +797,15 @@ export default function ItemCatalogue() {
         return { id: item.id, supplier_id: item.supplier_id, fields };
       });
       const columns = [...EXPORT_COLUMNS.map(col => col.label), 'Proposed MD Code', 'Source'];
-      const cartonSizeFor = catalogueCartonLookup(filtered, links, supplierDirectory, stockSnapshots);
-      const workbook = buildCatalogueWorkbook(data, columns, links, getCanonicalSupplierMap(supplierDirectory), cartonSizeFor);
+      const lookupPool = catalogueStockPoolLookup(filtered, links, supplierDirectory, snapshots);
+      const workbook = buildCatalogueWorkbook(data, columns, links, getCanonicalSupplierMap(supplierDirectory), (itemId, supplierId) => {
+        const stock = lookupPool(itemId, supplierId);
+        if (!stock?.pool.mapping || !stock.pool.snapshot) return null;
+        // Use only the confirmed supplier report. The catalogue price is exported separately.
+        const reportItem = { ...toItem(stock.item), supplierId: '', unitPrice: 0 };
+        const unitPrice = getSupplierOfferPrice(reportItem, supplierId, supplierDirectory, stock.mappings, snapshots);
+        return { cartonSize: stock.pool.cartonQty, unitPrice: unitPrice > 0 ? unitPrice : null };
+      });
       XLSX.writeFile(workbook, `Item_Catalogue_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
       success('Catalogue exported successfully');
     } catch {

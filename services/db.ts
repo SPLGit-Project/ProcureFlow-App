@@ -283,9 +283,18 @@ export const db = {
     },
 
     getSuppliers: async (): Promise<Supplier[]> => {
-        const { data, error } = await supabase.from('suppliers').select('*');
-        if (error) throw error;
-        return data.map((s: DbSupplierRow) => {
+        const suppliers: DbSupplierRow[] = [];
+        let from = 0;
+        const batchSize = 1000;
+        while (true) {
+            const { data, error } = await supabase.from('suppliers').select('*')
+                .order('id').range(from, from + batchSize - 1);
+            if (error) throw error;
+            suppliers.push(...(data || []));
+            if (!data || data.length < batchSize) break;
+            from += batchSize;
+        }
+        return suppliers.map((s: DbSupplierRow) => {
             const supplier = {
                 id: s.id,
                 name: s.name,
@@ -665,6 +674,7 @@ export const db = {
             const { data, error } = await supabase
                 .from('stock_snapshots')
                 .select('*')
+                .order('id')
                 .range(from, from + batchSize - 1);
             if (error) throw error;
             if (!data || data.length === 0) break;
