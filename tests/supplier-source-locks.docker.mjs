@@ -1,0 +1,19 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+const name=`pf-source-lock-${process.pid}`;
+function docker(args,input){const r=spawnSync('docker',args,{input,encoding:'utf8'});if(r.status!==0)throw Error(r.stderr);return r.stdout.trim();}
+function sql(text){return docker(['exec','-i',name,'psql','-U','postgres','-d','postgres','-v','ON_ERROR_STOP=1','-At'],text)}
+function sqlAsync(text){return new Promise((resolve,reject)=>{const p=spawn('docker',['exec','-i',name,'psql','-U','postgres','-d','postgres','-v','ON_ERROR_STOP=1','-At']);let out='',err='';p.stdout.on('data',d=>out+=d);p.stderr.on('data',d=>err+=d);p.on('close',code=>code?reject(Error(err)):resolve(out.trim()));p.stdin.end(text);});}
+const a='10000000-0000-4000-8000-000000000001',u='20000000-0000-4000-8000-000000000001',s='30000000-0000-4000-8000-000000000001',r='40000000-0000-4000-8000-000000000001';
+const value={report_id:r,supplier_id:s,storage_path:'fixture/path',detected_supplier_name:'Fixture Supplier',canonical_supplier_name:'Fixture Supplier',attachment_name:'Fixture.xlsx',report_date:'2026-12-14',received_at:'2026-12-14T00:00:00Z',content:true,supplier_and_date:true,suitable:true,digest:'a'.repeat(64),size:10};
+const call=`select public.register_reviewed_supplier_source('${u}', '${JSON.stringify(value)}'::jsonb);`;
+try {
+ docker(['run','--rm','-d','--network','none','--name',name,'-e','POSTGRES_PASSWORD=synthetic','postgres:17-alpine']);
+ for(let i=0;i<30;i++){const p=spawnSync('docker',['exec',name,'pg_isready','-U','postgres'],{encoding:'utf8'});if(p.status===0)break;await new Promise(resolve=>setTimeout(resolve,300));}
+ sql(`create role anon;create role authenticated;create role service_role;create table public.users(id uuid primary key,auth_user_id uuid,role_id text,status text);create table public.suppliers(id uuid primary key,name text);create table public.email_ingestion_queue(id uuid primary key,detected_supplier_id uuid,detected_supplier_name text,attachment_name text,report_date date,received_at timestamptz,status text,storage_path text);create table public.supplier_source_reports(id uuid primary key,supplier_id uuid,supplier_name text,attachment_name text,report_date date,received_at timestamptz,content_sha256 text,byte_size integer,reviewed_at timestamptz,reviewed_by uuid,review_basis text);insert into users values ('${a}','${u}','ADMIN','APPROVED');insert into suppliers values ('${s}','Fixture Supplier');insert into email_ingestion_queue values ('${r}','${s}','Fixture Supplier','Fixture.xlsx','2026-12-14','2026-12-14T00:00:00Z','PROCESSED','fixture/path');`);
+ sql(await readFile('supabase/migrations/20261218030000_atomic_supplier_source_review.sql','utf8'));
+ const update=sqlAsync("begin;update email_ingestion_queue set status='FAILED';select pg_sleep(1.5);commit;");await new Promise(resolve=>setTimeout(resolve,350));const started=Date.now();assert.equal(await sqlAsync(call),'REVIEW_CHANGED');assert.ok(Date.now()-started>800,'registration did not wait for queue lock');await update;assert.equal(sql('select count(*) from supplier_source_reports;'),'0');
+ sql("update email_ingestion_queue set status='PROCESSED';");const register=sqlAsync(`begin;${call} select pg_sleep(1.5);commit;`);await new Promise(resolve=>setTimeout(resolve,350));const started2=Date.now();await sqlAsync("update email_ingestion_queue set status='FAILED';");assert.ok(Date.now()-started2>800,'update did not wait for registration lock');assert.match(await register,/REGISTERED/);assert.equal(sql('select count(*) from supplier_source_reports;'),'1');
+ console.log('PASS two Postgres connections: update-first rejects; register-first serializes update');
+} finally {try{docker(['stop',name])}catch{}}
