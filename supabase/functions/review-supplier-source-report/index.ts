@@ -34,6 +34,9 @@ Deno.serve(async (request) => {
   const { data: allowed, error: accessError } = await caller.rpc("can_view_supplier_source_reports");
   if (accessError || !allowed) return json({ error: "ACCESS_DENIED" }, 403);
 
+  // Temporary hold while transactional publication is being prepared.
+  if (input.action === "publish") return json({ error: "PUBLICATION_PAUSED" }, 503);
+
   const server = createClient(url, service, { auth });
   if (input.action === "list") {
     const offset = input.offset ?? 0;
