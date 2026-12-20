@@ -19,25 +19,44 @@ export function resolveStockPool(itemId: string, supplierId: string,
   let matches = exact.length ? exact : candidates.filter(s =>
     [s.supplierSku, s.customerStockCode, s.customerStockCodeRaw, s.customerStockCodeNorm].some(c => !!c && targets.has(code(c))));
   const isNcc = canonical.includes('ncc');
-  const itemMatches = item ? matches.filter(s => code(s.productName) === code(item.name)) : [];
-  if (itemMatches.length) matches = itemMatches;
-  const customerMatches = item?.sku ? matches.filter(s =>
-    [s.customerStockCode, s.customerStockCodeRaw, s.customerStockCodeNorm].some(value => code(value) === code(item.sku))) : [];
+  // Establish the customer identity before applying freshness. A product name
+  // is descriptive and may change in a later supplier report.
+  const requiredCustomer = code(mapping?.supplierCustomerStockCode);
+  const customerTargets = new Set([requiredCustomer || item?.sku].filter(Boolean).map(code));
+  const customerCode = (row: SupplierStockSnapshot) => code(row.customerStockCode || row.customerStockCodeRaw || row.customerStockCodeNorm);
+  const customerMatches = matches.filter(row => customerTargets.has(customerCode(row)) && !!customerCode(row));
+  const unqualified = matches;
   if (customerMatches.length) matches = customerMatches;
+  const latestQualified = Math.max(...matches.map(row => Date.parse(row.snapshotDate)).filter(Number.isFinite));
+  // A newer or simultaneous row without customer identity cannot safely be
+  // discarded when we already know there are customer-specific rows.
+  const missingIdentity = (!!requiredCustomer && customerMatches.length === 0) ||
+    (customerMatches.length > 0 && unqualified.some(row =>
+      !customerCode(row) && Date.parse(row.snapshotDate) >= latestQualified));
+  matches = matches.filter(row => Date.parse(row.snapshotDate) === latestQualified);
+  const datedMatches = matches;
+  const distinctCustomers = new Set(matches.map(customerCode).filter(Boolean));
+  const ambiguousCustomer = !customerMatches.length && distinctCustomers.size > 1;
+  // Name is only a tie-breaker among same-date rows for a resolved identity.
+  const itemMatches = item ? matches.filter(row => code(row.productName) === code(item.name)) : [];
+  if (itemMatches.length && !ambiguousCustomer) matches = itemMatches;
   const snapshot = matches.sort((a, b) => Date.parse(b.snapshotDate) - Date.parse(a.snapshotDate) ||
     (isNcc ? Number(b.stockType === 'CUSTOM') - Number(a.stockType === 'CUSTOM') : 0) || (a.id || '').localeCompare(b.id))[0];
+  const conflictingIdentity = !!snapshot && !!item?.name && code(snapshot.productName) !== code(item.name) &&
+    unqualified.some(row => Date.parse(row.snapshotDate) === Date.parse(snapshot.snapshotDate) &&
+      code(row.productName) === code(item.name) && !!customerCode(row) && customerCode(row) !== customerCode(snapshot));
   const poolSku = snapshot?.sourceSupplierSku || snapshot?.supplierSku || mapping?.supplierSku;
   const poolCustomerCode = code(snapshot?.customerStockCode || snapshot?.customerStockCodeRaw || snapshot?.customerStockCodeNorm);
   const itemIds = new Set([itemId]);
   if (poolSku) mappings.filter(m => ids.has(m.supplierId) && m.mappingStatus === 'CONFIRMED' && (isNcc
     ? !!poolCustomerCode && [m.supplierCustomerStockCode, m.supplierSku, m.internalSku].some(c => code(c) === poolCustomerCode)
-    : code(m.supplierSku) === code(snapshot?.supplierSku || poolSku) && (!snapshot?.sourceSupplierSku || !m.productName || code(m.productName) === code(snapshot.productName))))
+    : code(m.supplierSku) === code(snapshot?.supplierSku || poolSku)))
     .forEach(m => itemIds.add(m.productId));
   const peers = snapshot ? snapshots.filter(s => ids.has(s.supplierId) && code(s.sourceSupplierSku || s.supplierSku) === code(poolSku) &&
     Date.parse(s.snapshotDate) === Date.parse(snapshot.snapshotDate) && (!isNcc || code(s.customerStockCode || s.customerStockCodeRaw || s.customerStockCodeNorm) === poolCustomerCode)) : [];
-  const sameDateMatches = snapshot ? matches.filter(s => Date.parse(s.snapshotDate) === Date.parse(snapshot.snapshotDate) && (!isNcc || s.stockType === snapshot.stockType)) : [];
+  const sameDateMatches = snapshot ? datedMatches.filter(s => Date.parse(s.snapshotDate) === Date.parse(snapshot.snapshotDate) && (!isNcc || s.stockType === snapshot.stockType)) : [];
   const ambiguousMapping = new Set(sameDateMatches.map(s => code(s.sourceSupplierSku || s.supplierSku))).size > 1;
-  const hasConflict = ambiguousMapping || new Set(peers.map(s => Number(s.availableQty ?? s.stockOnHand ?? 0))).size > 1;
+  const hasConflict = missingIdentity || ambiguousCustomer || conflictingIdentity || ambiguousMapping || new Set(peers.map(s => Number(s.availableQty ?? s.stockOnHand ?? 0))).size > 1;
   const hasPriceConflict = new Set(sameDateMatches.map(s => {
     const price = s.sellPrice ?? s.unitPrice;
     return price == null ? 'missing' : String(Number(price));

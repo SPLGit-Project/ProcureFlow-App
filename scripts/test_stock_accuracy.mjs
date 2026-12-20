@@ -104,12 +104,12 @@ await check('Offer price uses the selected supplier snapshot', () => assert.equa
 await check('Unknown alternate price cannot borrow the default catalogue price', () => assert.equal(getSupplierOfferPrice({ id: 'a', supplierId: 'supplier', unitPrice: 5.56 }, 'other', suppliers, maps, [snapshot]), 0));
 await check('Latest supplier price wins', () => assert.equal(getSupplierOfferPrice({ id: 'a' }, 'supplier', suppliers, maps, [snapshot, { ...snapshot, id: 'new', snapshotDate: '2026-10-06', sellPrice: 8 }]), 8));
 
-await check('An offer price comes from the exact row selected for its stock pool', () => {
+await check('Contradictory customer code and name cannot select an offer price', () => {
   const item = { id: 'a', sku: 'ITEM-A', name: 'Bath robe', supplierId: 'supplier' };
   const first = { ...snapshot, id: 'a-stock-row', productName: 'Bath robe', customerStockCode: 'OTHER', sellPrice: 20.55 };
   const other = { ...snapshot, id: 'b-other-row', productName: 'Different product', customerStockCode: 'ITEM-A', sellPrice: 2.55 };
-  assert.equal(resolveStockPool('a', 'supplier', suppliers, maps, [first, other], item).snapshot.id, 'a-stock-row');
-  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 20.55);
+  assert.equal(resolveStockPool('a', 'supplier', suppliers, maps, [first, other], item).hasConflict, true);
+  assert.equal(getSupplierOfferPrice(item, 'supplier', suppliers, maps, [first, other]), 0);
 });
 
 await check('Indistinguishable offers with different prices are unavailable', () => {
@@ -160,6 +160,7 @@ await pg.exec(`
 await pg.exec(fs.readFileSync('supabase/migrations/20261006033300_supplier_stock_accuracy.sql', 'utf8'));
 await pg.exec(fs.readFileSync('supabase/migrations/20261006033848_stock_handover_expiry_guard.sql', 'utf8'));
 await pg.exec(fs.readFileSync('supabase/migrations/20261006034116_stock_schema_compatibility.sql', 'utf8'));
+await pg.exec(fs.readFileSync('supabase/migrations/20261219000000_stock_pool_identity_freshness.sql', 'utf8'));
 await pg.exec('ALTER TABLE po_requests DROP updated_at; ALTER TABLE roles DROP site_scope_mode');
 await pg.query('INSERT INTO users VALUES ($1,$2,\'Fixture Requester\',\'APPROVED\',\'REQUESTER\',\'{}\')', [user, auth]);
 await pg.query('INSERT INTO roles VALUES (\'REQUESTER\',\'{}\')');
