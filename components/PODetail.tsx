@@ -1065,7 +1065,7 @@ const PODetail = () => {
   };
 
   return (
-    <div className="max-w-6xl mx-auto pb-20">
+    <div className="w-full min-w-0 max-w-6xl mx-auto pb-20">
       <button type="button" onClick={() => navigate(-1)} className="flex items-center text-secondary hover:text-primary dark:hover:text-white mb-6 transition-colors font-medium text-sm">
         <ArrowLeft size={16} className="mr-1" /> Back to List
       </button>
@@ -1154,7 +1154,7 @@ const PODetail = () => {
                        <FileText size={18} /> Details for Concur
                    </button>
                )}
-              {canLinkConcurRequest && (
+              {canLinkConcurRequest && po.status !== 'CANCELLED' && (
                     <button disabled={isSubmitting} type="button" onClick={() => setIsConcurRequestModalOpen(true)} className="w-full lg:w-auto justify-center px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-500 flex items-center gap-2 shadow-lg shadow-indigo-600/20 animate-pulse font-medium disabled:opacity-50 disabled:animate-none">
                        <LinkIcon size={18} /> Enter Request #
                     </button>
@@ -1163,16 +1163,6 @@ const PODetail = () => {
                      <button disabled={isSubmitting} type="button" onClick={() => setIsConcurModalOpen(true)} className={`w-full lg:w-auto justify-center px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-500 flex items-center gap-2 shadow-lg shadow-indigo-600/20 font-medium disabled:opacity-50 ${po.status === 'APPROVED_PENDING_CONCUR' ? 'animate-pulse' : ''}`}>
                         <LinkIcon size={18} /> {po.status === 'ACTIVE' ? 'Amend Concur PO' : 'Link Concur PO'}
                      </button>
-              )}
-              {canReReserve && (
-                    <button 
-                        disabled={isSubmitting} 
-                        type="button" 
-                        onClick={() => setIsReReserveModalOpen(true)} 
-                        className="w-full lg:w-auto justify-center px-4 py-2.5 bg-emerald-600 text-white rounded-xl hover:bg-emerald-500 flex items-center gap-2 shadow-lg shadow-emerald-600/20 font-bold disabled:opacity-50 transition-all"
-                    >
-                        <RotateCcw size={18} /> Re-Reserve Stock
-                    </button>
               )}
               {canReceive && (
                    <button disabled={isSubmitting} type="button" onClick={() => setIsDeliveryModalOpen(true)} className={`w-full lg:w-auto justify-center px-4 py-2.5 rounded-xl flex items-center gap-2 font-medium shadow-lg transition-all disabled:opacity-50 ${
@@ -1238,15 +1228,6 @@ const PODetail = () => {
                                     </p>
                                 </div>
                             </div>
-                            {canLinkConcur && (
-                                <button
-                                    type="button"
-                                    onClick={() => setIsConcurModalOpen(true)}
-                                    className="shrink-0 w-full sm:w-auto px-4 py-2.5 rounded-xl font-semibold text-sm shadow-md transition-all flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-600/20"
-                                >
-                                    <LinkIcon size={16} /> Link Concur PO #
-                                </button>
-                            )}
                         </div>
                     </div>
                 );
@@ -1291,19 +1272,6 @@ const PODetail = () => {
                                 </p>
                             </div>
                         </div>
-                        {canLinkConcurRequest && (
-                            <button
-                                type="button"
-                                onClick={() => setIsConcurRequestModalOpen(true)}
-                                className={`shrink-0 w-full sm:w-auto px-4 py-2.5 rounded-xl font-semibold text-sm shadow-md transition-all flex items-center justify-center gap-2 ${
-                                    isCritical 
-                                        ? 'bg-red-600 hover:bg-red-500 text-white shadow-red-600/20' 
-                                        : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-600/20'
-                                }`}
-                            >
-                                <LinkIcon size={16} /> Enter Request #
-                            </button>
-                        )}
                     </div>
                 </div>
             );
@@ -1345,7 +1313,7 @@ const PODetail = () => {
                             )}
                         </div>
                     </div>
-                    <div className="flex items-center gap-2.5 flex-wrap w-full md:w-auto shrink-0">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full md:w-auto shrink-0">
                         {canLinkConcurRequest && (
                             <button
                                 type="button"
@@ -2355,14 +2323,14 @@ const PODetail = () => {
 
       {isReReserveModalOpen && (
         <div className="fixed inset-0 bg-black/50 dark:bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm animate-fade-in">
-            <div className="bg-white dark:bg-nocturne rounded-2xl shadow-xl max-w-2xl w-full p-6 border border-gray-200 dark:border-gray-800 transform transition-all scale-100 max-h-[90vh] flex flex-col">
+            <div role="dialog" aria-modal="true" aria-labelledby="re-reserve-heading" className="bg-white dark:bg-nocturne rounded-2xl shadow-xl max-w-2xl w-full p-4 sm:p-6 border border-gray-200 dark:border-gray-800 transform transition-all scale-100 max-h-[90vh] flex flex-col">
                 <div className="flex items-start justify-between mb-4 pb-3 border-b border-gray-100 dark:border-gray-800">
                     <div className="flex items-center gap-3">
                         <div className="p-2.5 bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 rounded-xl">
                             <RotateCcw size={22} />
                         </div>
                         <div>
-                            <h2 className="text-xl font-bold text-primary dark:text-white">Re-Reserve Supplier Stock</h2>
+                            <h2 id="re-reserve-heading" className="text-xl font-bold text-primary dark:text-white">Re-Reserve Supplier Stock</h2>
                             <p className="text-xs text-secondary dark:text-gray-400 mt-0.5">
                                 Request: <span className="font-mono font-bold text-primary dark:text-white">{po.displayId || po.id}</span> • Supplier: <span className="font-medium text-primary dark:text-white">{po.supplierName}</span>
                             </p>
@@ -2371,6 +2339,7 @@ const PODetail = () => {
                     <button
                         type="button"
                         onClick={() => setIsReReserveModalOpen(false)}
+                        aria-label="Close re-reserve dialog"
                         className="p-2 text-secondary hover:text-primary dark:text-gray-400 dark:hover:text-white rounded-lg hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
                     >
                         <X size={20} />
@@ -2411,7 +2380,7 @@ const PODetail = () => {
                                             <div className="font-semibold text-primary dark:text-white truncate">
                                                 {line.itemName}
                                             </div>
-                                            <div className="text-[11px] text-secondary dark:text-gray-400 flex items-center gap-2 mt-0.5">
+                                            <div className="text-[11px] text-secondary dark:text-gray-400 flex flex-wrap items-center gap-2 mt-0.5">
                                                 <span className="font-mono">SKU: {line.sku || '-'}</span>
                                                 <span>•</span>
                                                 <span>Qty Requested: <strong>{line.quantityOrdered}</strong></span>
@@ -2456,7 +2425,7 @@ const PODetail = () => {
                     </div>
                 </div>
 
-                <div className="flex justify-end gap-3 mt-5 pt-3 border-t border-gray-100 dark:border-gray-800">
+                <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-3 mt-5 pt-3 border-t border-gray-100 dark:border-gray-800">
                     <button
                         disabled={isSubmitting}
                         type="button"
