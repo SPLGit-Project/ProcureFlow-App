@@ -313,7 +313,7 @@ function doesItemMatchSearch(item: ItemRow, rawQuery: string): boolean {
 }
 
 type TabType = 'all' | 'workflow' | 'legacy';
-type SupplierLinks = { status: 'loading' | 'error' } | { status: 'ready'; links: CatalogueSupplierMapping[] };
+type SupplierLinks = ({ status: 'loading' | 'error' } | { status: 'ready'; links: CatalogueSupplierMapping[] }) & { key?: string };
 
 async function loadConfirmedSupplierLinks(signal: AbortSignal): Promise<CatalogueSupplierMapping[]> {
   const links: CatalogueSupplierMapping[] = [];
@@ -426,7 +426,9 @@ export default function ItemCatalogue() {
     activeSiteIds,
     isLoadingData,
     mappingRefreshError,
+    mappingSyncPending,
     retryMappingRefresh,
+    mappings,
   } = useApp();
   const { toasts, dismissToast, success, error: showError } = useToast();
 
@@ -438,6 +440,10 @@ export default function ItemCatalogue() {
   const [groupBySupplier, setGroupBySupplier] = useState(false);
   const [supplierLinks, setSupplierLinks] = useState<SupplierLinks>({ status: 'loading' });
   const [supplierLinksRetry, setSupplierLinksRetry] = useState(0);
+  const supplierLinkKey = JSON.stringify([currentUser?.id, authSessionId, mappingRefreshError,
+    mappings.map(m => [m.id,m.productId,m.supplierId,m.supplierSku,m.supplierCustomerStockCode,m.mappingStatus,m.matchPriority,m.packConversionFactor,m.mappingMethod,m.confidenceScore,m.updatedAt,m.manualOverride,m.internalSku])]);
+  const activeSupplierLinks: SupplierLinks = supplierLinks.key === supplierLinkKey ? supplierLinks : { status: 'loading' };
+
   const [isExporting, setIsExporting] = useState(false);
   const exportRequest = useRef<AbortController | null>(null);
 
@@ -598,19 +604,23 @@ export default function ItemCatalogue() {
   useEffect(() => { loadData(); }, [loadData]);
 
   useEffect(() => {
-    if (isLoading) return;
+    if (isLoading || mappingRefreshError) return;
     const controller = new AbortController();
-    setSupplierLinks({ status: 'loading' });
+    setSupplierLinks({ status: 'loading', key: supplierLinkKey });
     loadConfirmedSupplierLinks(controller.signal).then(
       links => {
-        if (!controller.signal.aborted) setSupplierLinks({ status: 'ready', links });
+        if (!controller.signal.aborted) setSupplierLinks({ status: 'ready', links, key: supplierLinkKey });
       },
       () => {
-        if (!controller.signal.aborted) setSupplierLinks({ status: 'error' });
+        if (!controller.signal.aborted) setSupplierLinks({ status: 'error', key: supplierLinkKey });
       },
     );
     return () => controller.abort();
-  }, [currentUser?.id, isLoading, items, supplierLinksRetry]);
+  }, [isLoading, mappingRefreshError, supplierLinkKey, supplierLinksRetry]);
+
+  useEffect(() => {
+    if (mappingRefreshError) exportRequest.current?.abort();
+  }, [mappingRefreshError]);
 
   // ── Derived filter options (from full unfiltered list) ────────────────────
 
@@ -703,10 +713,10 @@ export default function ItemCatalogue() {
   ]);
 
   const resolvedSupplierGroups = useMemo(() => (
-    !isLoadingData && supplierLinks.status === 'ready'
-      ? groupCatalogueItems(filtered, supplierLinks.links, getCanonicalSupplierMap(suppliers))
+    !isLoadingData && activeSupplierLinks.status === 'ready'
+      ? groupCatalogueItems(filtered, activeSupplierLinks.links, getCanonicalSupplierMap(suppliers))
       : null
-  ), [filtered, isLoadingData, supplierLinks, suppliers]);
+  ), [filtered, isLoadingData, activeSupplierLinks, suppliers]);
   const supplierGroups = groupBySupplier ? resolvedSupplierGroups : null;
   const supplierPrices = useMemo(() => {
     const prices = new Map<string, number | null>();
@@ -726,8 +736,8 @@ export default function ItemCatalogue() {
   }, [items, resolvedSupplierGroups, supplierLinks, suppliers, stockSnapshots]);
   const cartonsByItemId = useMemo(() => {
     const result = new Map<string, CatalogueCarton[]>();
-    if (mappingRefreshError || !resolvedSupplierGroups || supplierLinks.status !== 'ready' || !stockSnapshots.length) return result;
-    const lookupPool = catalogueStockPoolLookup(items, supplierLinks.links, suppliers, stockSnapshots);
+    if (mappingRefreshError || !resolvedSupplierGroups || activeSupplierLinks.status !== 'ready' || !stockSnapshots.length) return result;
+    const lookupPool = catalogueStockPoolLookup(items, activeSupplierLinks.links, suppliers, stockSnapshots);
     for (const group of resolvedSupplierGroups.groups) {
       const supplierId = getCatalogueGroupSupplierId(group.id);
       for (const item of group.items) {
@@ -741,7 +751,7 @@ export default function ItemCatalogue() {
       }
     }
     return result;
-  }, [items, resolvedSupplierGroups, stockSnapshots, supplierLinks, suppliers, mappingRefreshError]);
+  }, [items, resolvedSupplierGroups, stockSnapshots, activeSupplierLinks, suppliers, mappingRefreshError]);
   const catalogueSections = supplierGroups?.groups ?? [{ id: 'flat', name: null, items: filtered }];
   const visibleItemCount = supplierGroups?.uniqueItemCount ?? filtered.length;
 
@@ -780,7 +790,7 @@ export default function ItemCatalogue() {
   // ── Export ────────────────────────────────────────────────────────────────
 
   const handleExport = async () => {
-    if (exportRequest.current || isLoading || isLoadingData || mappingRefreshError || lastOrdered.status !== 'ready') return;
+    if (exportRequest.current || isLoading || isLoadingData || mappingRefreshError || activeSupplierLinks.status !== 'ready' || lastOrdered.status !== 'ready') return;
     const controller = new AbortController();
     const exportScopeKey = historyScopeKey;
     const isCurrent = () => !controller.signal.aborted && currentHistoryScope.current === exportScopeKey;
@@ -979,7 +989,7 @@ export default function ItemCatalogue() {
 
           <button
             onClick={handleExport}
-            disabled={isExporting || isLoading || isLoadingData || !!mappingRefreshError || lastOrdered.status !== 'ready'}
+            disabled={isExporting || isLoading || isLoadingData || !!mappingRefreshError || activeSupplierLinks.status !== 'ready' || lastOrdered.status !== 'ready'}
             aria-busy={isExporting}
             className="flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest text-gray-500 bg-white dark:bg-nocturne border border-gray-100 dark:border-gray-800 rounded-xl hover:bg-gray-50 dark:hover:bg-white/5 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
           >
@@ -1323,7 +1333,10 @@ export default function ItemCatalogue() {
           </div>
           <p className="basis-full text-xs text-gray-500">Last Ordered uses completed receipts for requests you can view in the selected sites.</p>
           {mappingRefreshError && <div role="alert" className="basis-full text-xs text-amber-700">
-            {mappingRefreshError} <button type="button" className="underline font-semibold" onClick={() => void retryMappingRefresh()}>Retry refresh</button>
+            {mappingRefreshError} <button type="button" className="underline font-semibold" onClick={() => void retryMappingRefresh()}>{mappingSyncPending ? 'Retry item sync and refresh' : 'Retry refresh'}</button>
+          </div>}
+          {!mappingRefreshError && activeSupplierLinks.status === 'error' && <div role="alert" className="basis-full text-xs text-amber-700">
+            Supplier links could not be refreshed. <button type="button" className="underline font-semibold" onClick={() => setSupplierLinksRetry(value => value + 1)}>Retry</button>
           </div>}
           {lastOrdered.status === 'error' && <div role="alert" className="basis-full text-xs text-red-600">
             Last Ordered is unavailable for the selected sites.
@@ -1370,9 +1383,9 @@ export default function ItemCatalogue() {
               </button>
             )}
           </div>
-        ) : groupBySupplier && (isLoadingData || supplierLinks.status !== 'ready') ? (
+        ) : groupBySupplier && (isLoadingData || activeSupplierLinks.status !== 'ready') ? (
           <div className="px-6 py-8 text-sm text-gray-600 dark:text-gray-300">
-            {isLoadingData || supplierLinks.status === 'loading' ? (
+            {isLoadingData || activeSupplierLinks.status === 'loading' ? (
               <p role="status">Loading supplier groups…</p>
             ) : (
               <>

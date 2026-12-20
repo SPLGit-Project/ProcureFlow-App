@@ -1806,7 +1806,12 @@ export const db = {
             supabase.from('supplier_product_map').select('supplier_sku, supplier_customer_stock_code, product_id').eq('mapping_status', 'CONFIRMED').neq('supplier_id', supplierId)
         ]);
 
-        if (!snapshotsRes.data || !itemsRes.data) return { confirmed: 0, proposed: 0 };
+        for (const response of [snapshotsRes, itemsRes, existingMappingsRes, globalMappingsRes]) {
+            if (response.error) throw response.error;
+        }
+        if (!snapshotsRes.data || !itemsRes.data || !existingMappingsRes.data || !globalMappingsRes.data) {
+            throw new Error('Auto-mapping source read returned no data.');
+        }
         
         const snapshots = snapshotsRes.data;
         const items = itemsRes.data;
@@ -2226,7 +2231,8 @@ export const db = {
                     })
                     .eq('id', m.product_id);
                 
-                if (!uErr) updatedCount++;
+                if (uErr) throw uErr;
+                updatedCount++;
             }
         }
 

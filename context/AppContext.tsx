@@ -22,7 +22,8 @@ import { resetSessionLinenFact } from '../constants/linenFacts.ts';
 import { SYDNEY_APPROVAL_SITE_ID, validLinkedRequestId } from '../utils/requestDeepLink.mjs';
 import { clearFeatureUpdatePresentation, getFeatureUpdateSessionId } from '../utils/featureUpdateSession.ts';
 
-export type MappingMutationResult = { status: 'applied' | 'applied_refresh_failed'; message?: string };
+export type MappingMutationResult = { status: 'applied' | 'applied_refresh_failed' | 'blocked_pending_recovery'; message?: string };
+export type AutoMappingResult = MappingMutationResult & { confirmed: number; proposed: number };
 
 interface DevelopmentFixtures {
   users: User[];
@@ -297,10 +298,11 @@ interface AppContextType {
   // Master Product / Mapping / Availability
   mappings: SupplierProductMap[];
   mappingRefreshError: string | null;
+  mappingSyncPending: boolean;
   retryMappingRefresh: () => Promise<boolean>;
   availability: ProductAvailability[];
   importMasterProducts: (newItems: Partial<Item>[], archiveMissing?: boolean) => Promise<{ created: number; updated: number; deactivated: number; skipped: number }>;
-  generateMappings: () => Promise<void>;
+  generateMappings: () => Promise<MappingMutationResult>;
   updateMapping: (map: SupplierProductMap) => Promise<MappingMutationResult>;
   refreshAvailability: (snapshotsOverride?: SupplierStockSnapshot[], mappingsOverride?: SupplierProductMap[]) => Promise<void>;
   runDataBackfill: () => Promise<void>;
@@ -366,7 +368,7 @@ interface AppContextType {
   getDirectoryService: () => Promise<DirectoryService | null>;
 
 
-  runAutoMapping: (supplierId: string) => Promise<{ confirmed: number, proposed: number }>;
+  runAutoMapping: (supplierId: string) => Promise<AutoMappingResult>;
   deletePO: (id: string) => Promise<void>;
   getMappingQueue: (supplierId?: string) => Promise<SupplierProductMap[]>;
   deleteMapping: (id: string) => Promise<MappingMutationResult>;
@@ -572,6 +574,8 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
   // New State
   const [rawMappings, setMappings] = useState<SupplierProductMap[]>([]);
   const [mappingRefreshError, setMappingRefreshError] = useState<string | null>(null);
+  const [mappingSyncPending, setMappingSyncPending] = useState(false);
+  const pendingMappingSync = React.useRef(new Set<string>());
   const mappings = React.useMemo(() => mappingRefreshError ? [] : enrichSupplierMappings(rawMappings, items), [rawMappings, items, mappingRefreshError]);
   const [availability, setAvailability] = useState<ProductAvailability[]>([]);
   const [attributeOptions, setAttributeOptions] = useState<AttributeOption[]>([]);
@@ -3355,21 +3359,27 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
       return await db.getItemFieldRegistry();
   };
 
-  const runAutoMapping = async (supplierId: string) => {
-      const result = await db.runAutoMapping(supplierId);
-      // Immediately sync after auto-mapping for seamless updates
-      await db.syncItemsFromSnapshots(supplierId);
-      const [freshItems, freshMappings, freshSnapshots] = await Promise.all([
-          db.getItems(),
-          db.getMappings(),
-          db.getStockSnapshots()
-      ]);
-      setItems(freshItems);
-      setMappings(freshMappings);
-      setStockSnapshots(freshSnapshots);
-      await refreshAvailability(freshSnapshots, freshMappings, freshItems);
+  const runAutoMapping = async (supplierId: string): Promise<AutoMappingResult> => {
+      if (mappingRefreshError) return { status: 'blocked_pending_recovery', message: mappingRefreshError, confirmed: 0, proposed: 0 };
+      let result = { confirmed: 0, proposed: 0 };
+      // A failed request may have reached the server; recovery must complete
+      // the supplier item sync before stock can be made available again.
+      pendingMappingSync.current.add(supplierId);
+      setMappingSyncPending(true);
+      setIsStockReady(false);
+      try {
+          result = await db.runAutoMapping(supplierId);
+          await db.syncItemsFromSnapshots(supplierId);
+          pendingMappingSync.current.delete(supplierId);
+          setMappingSyncPending(pendingMappingSync.current.size > 0);
+          await refreshMappingState();
+      } catch {
+          const message = 'Auto-mapping may have applied changes, but item sync or stock refresh did not complete. Do not rerun auto-mapping; retry the pending sync and refresh.';
+          invalidateMappingState(message);
+          return { ...result, status: 'applied_refresh_failed', message };
+      }
       logAction('AUTO_MAPPING_RUN', { supplierId, result });
-      return result;
+      return { ...result, status: 'applied' };
   };
 
   const refreshMappingState = async () => {
@@ -3394,15 +3404,22 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
 
   const retryMappingRefresh = async (): Promise<boolean> => {
       try {
+          for (const supplierId of pendingMappingSync.current) {
+              await db.syncItemsFromSnapshots(supplierId);
+              pendingMappingSync.current.delete(supplierId);
+          }
+          setMappingSyncPending(false);
           await refreshMappingState();
           return true;
       } catch {
-          invalidateMappingState('Mapping refresh is still unavailable. Stock remains unavailable; retry refresh.');
+          setMappingSyncPending(pendingMappingSync.current.size > 0);
+          invalidateMappingState('Mapping sync or refresh is still unavailable. Stock remains unavailable; retry the pending work.');
           return false;
       }
   };
 
   const deleteMapping = async (id: string): Promise<MappingMutationResult> => {
+      if (mappingRefreshError) return { status: 'blocked_pending_recovery', message: mappingRefreshError };
       await db.deleteMapping(id);
       setIsStockReady(false);
       try {
@@ -3458,21 +3475,25 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
 
 
   
-  const generateMappings = async () => {
+  const generateMappings = async (): Promise<MappingMutationResult> => {
+       if (mappingRefreshError) return { status: 'blocked_pending_recovery', message: mappingRefreshError };
        console.warn('generateMappings is deprecated. Use runAutoMapping(supplierId)');
        const suppliers = await db.getSuppliers();
-       for (const sup of suppliers) {
-           await db.runAutoMapping(sup.id);
+       setIsStockReady(false);
+       try {
+           for (const sup of suppliers) await db.runAutoMapping(sup.id);
+           await refreshMappingState();
+       } catch {
+           const message = 'Batch auto-mapping may have applied changes, but stock and mappings could not be refreshed. Do not rerun the batch; retry refresh.';
+           invalidateMappingState(message);
+           return { status: 'applied_refresh_failed', message };
        }
-       const [freshItems, freshMappings, freshSnapshots] = await Promise.all([db.getItems(), db.getMappings(), db.getStockSnapshots()]);
-       setItems(freshItems);
-       setMappings(freshMappings);
-       setStockSnapshots(freshSnapshots);
-       await refreshAvailability(freshSnapshots, freshMappings, freshItems);
        logAction('GENERATE_MAPPINGS_DEPRECATED_CALL', { message: 'Called deprecated function' });
+       return { status: 'applied' };
   };
 
   const upsertMapping = async (mapping: SupplierProductMap): Promise<MappingMutationResult> => {
+        if (mappingRefreshError) return { status: 'blocked_pending_recovery', message: mappingRefreshError };
         await db.upsertMapping(mapping);
         setIsStockReady(false);
         try {
@@ -3678,7 +3699,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
     pos: filteredPos, allPos: pos, focusLinkedRequest, linkedRequestLoading, // Only detail sees the focused order.
     suppliers, items, sites, userSites, catalog, stockSnapshots,
     emailIngestionQueue, refreshEmailIngestionQueue, updateEmailIngestionItem, claimEmailIngestionItem, downloadInboxAttachment,
-    mappings, mappingRefreshError, retryMappingRefresh, availability: mappingRefreshError ? [] : availability, attributeOptions,
+    mappings, mappingRefreshError, mappingSyncPending, retryMappingRefresh, availability: mappingRefreshError ? [] : availability, attributeOptions,
 
     // Methods
     importMasterProducts, generateMappings, updateMapping: upsertMapping, refreshAvailability, runDataBackfill,
@@ -3746,7 +3767,7 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
   }), [
     currentUser, isAuthenticated, authSessionId, activeSiteIds, isLoadingAuth, isPendingApproval, isLoadingData,
     users, roles, teamsWebhookUrl, inboundEmailAddress, theme, branding,
-    filteredPos, pos, focusLinkedRequest, linkedRequestLoading, stockPos, isStockReady, mappingRefreshError, suppliers, items, sites, catalog, stockSnapshots, mappings, availability, attributeOptions,
+    filteredPos, pos, focusLinkedRequest, linkedRequestLoading, stockPos, isStockReady, mappingRefreshError, mappingSyncPending, suppliers, items, sites, catalog, stockSnapshots, mappings, availability, attributeOptions,
     workflowSteps, notificationRules,
     notifications, unreadNotificationCount, isNotificationDrawerOpen, isNotificationPrefsOpen, refreshNotifications,
     notificationPopups, dismissNotificationPopup, triggerNotificationPopup,

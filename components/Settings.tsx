@@ -243,7 +243,7 @@ const Settings = () => {
     emailIngestionQueue, refreshEmailIngestionQueue, updateEmailIngestionItem, claimEmailIngestionItem, downloadInboxAttachment,
     // Actions
     createPO, addSnapshot, importStockSnapshot, importMasterProducts, runDataBackfill, refreshAvailability,
-    mappings, generateMappings, updateMapping: applyMapping, deleteMapping: applyMappingDeletion, mappingRefreshError, retryMappingRefresh, syncItemsFromSnapshots,
+    mappings, generateMappings, updateMapping: applyMapping, deleteMapping: applyMappingDeletion, mappingRefreshError, mappingSyncPending, retryMappingRefresh, syncItemsFromSnapshots,
     // New Admin Caps
     getItemFieldRegistry, runAutoMapping, getMappingQueue,  upsertProductMaster, reloadData, updateProfile, sendWelcomeEmail, resendWelcomeEmail, archiveUser, reinstateUser, searchDirectory,
     archiveItem, getAuditLogs,
@@ -292,13 +292,13 @@ const Settings = () => {
   const updateMapping = async (mapping: SupplierProductMap): Promise<boolean> => {
       if (mappingRefreshError) { warning(mappingRefreshError); return false; }
       const result = await applyMapping(mapping);
-      if (result.status === 'applied_refresh_failed') { warning(result.message || 'Mapping was saved, but refresh failed.'); return false; }
+      if (result.status !== 'applied') { warning(result.message || 'Mapping was saved, but refresh failed.'); return false; }
       return true;
   };
   const deleteMapping = async (id: string): Promise<boolean> => {
       if (mappingRefreshError) { warning(mappingRefreshError); return false; }
       const result = await applyMappingDeletion(id);
-      if (result.status === 'applied_refresh_failed') { warning(result.message || 'Mapping was deleted, but refresh failed.'); return false; }
+      if (result.status !== 'applied') { warning(result.message || 'Mapping was deleted, but refresh failed.'); return false; }
       return true;
   };
 
@@ -1405,6 +1405,10 @@ const Settings = () => {
 
       await importStockSnapshot(supplier.id, importDateValue, fullSnapshots);
       const mappingResults = await runAutoMapping(supplier.id);
+      if (mappingResults.status !== 'applied') {
+          warning(mappingResults.message || 'Auto-mapping refresh is incomplete.');
+          return { recordsImported: fullSnapshots.length, mappingResults };
+      }
       // Auto-mapping already recalculates against its freshly read mappings and items.
       await reloadData();
 
@@ -1644,6 +1648,7 @@ const Settings = () => {
                       detectedSupplierName: detectedSupplier.name,
                       reportDate: parsed.reportDate,
                       rowsImported: result.recordsImported,
+                      error: result.mappingResults.status !== 'applied' ? result.mappingResults.message : null,
                       processedAt: new Date().toISOString()
                   });
                   processed++;
@@ -4116,7 +4121,7 @@ if __name__ == "__main__":
                       Ingest supplier inventory, review supplier items, and save confirmed mappings as memory for future uploads.
                   </p>
                   {mappingRefreshError && <div role="alert" className="mt-3 text-sm text-amber-700">
-                      {mappingRefreshError} <button type="button" className="underline font-semibold" onClick={() => void retryMappingRefresh()}>Retry refresh</button>
+                      {mappingRefreshError} <button type="button" className="underline font-semibold" onClick={() => void retryMappingRefresh()}>{mappingSyncPending ? 'Retry item sync and refresh' : 'Retry refresh'}</button>
                   </div>}
               </div>
 
@@ -4216,6 +4221,7 @@ if __name__ == "__main__":
                                   const results = [];
                                   for (const s of targetSuppliers) {
                                       const res = await runAutoMapping(s.id);
+                                      if (res.status !== 'applied') { warning(res.message || 'Auto-mapping refresh is incomplete.'); return; }
                                       results.push(`${s.name}: +${res.confirmed} Confirmed, +${res.proposed} Proposed`);
                                   }
                                   alert(results.join('\n'));
