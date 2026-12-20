@@ -36,9 +36,6 @@ Deno.serve(async (request) => {
   const { data: allowed, error: accessError } = await caller.rpc("can_view_supplier_source_reports");
   if (accessError || !allowed) return json({ error: "ACCESS_DENIED" }, 403);
 
-  // Temporary hold while transactional publication is being prepared.
-  if (input.action === "publish") return json({ error: "PUBLICATION_PAUSED" }, 503);
-
   const server = createClient(url, service, { auth });
   if (input.action === "list") {
     const offset = input.offset ?? 0;
@@ -97,26 +94,14 @@ Deno.serve(async (request) => {
   if (!input.digest || !/^[a-f0-9]{64}$/.test(input.digest)) return json({ error: "INVALID_REQUEST" }, 400);
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", buffer)), n => n.toString(16).padStart(2, "0")).join("");
   if (digest !== input.digest) return json({ error: "FILE_CHANGED" }, 409);
-  const [{ data: actor, error: actorError }, { data: supplier, error: supplierError }] = await Promise.all([
-    server.from("users").select("id").eq("auth_user_id", identity.user.id).eq("role_id", "ADMIN").eq("status", "APPROVED").maybeSingle(),
-    server.from("suppliers").select("name").eq("id", source.detected_supplier_id).maybeSingle(),
-  ]);
-  if (actorError || supplierError) return json({ error: "UNAVAILABLE" }, 503);
-  if (!actor || !supplier?.name) return json({ error: "ACCESS_DENIED" }, 403);
-  const { error: insertError } = await server.from("supplier_source_reports").insert({
-    id: source.id,
-    supplier_id: source.detected_supplier_id,
-    supplier_name: supplier.name,
-    attachment_name: source.attachment_name,
-    report_date: source.report_date,
-    received_at: source.received_at,
-    content_sha256: digest,
-    byte_size: file.size,
-    reviewed_at: new Date().toISOString(),
-    reviewed_by: actor.id,
-    review_basis: "Administrator attested workbook inspection, supplier and date, and suitability for use",
+  // Service-role-only RPC locks and revalidates all mutable metadata and the
+  // approved reviewer in the same transaction as registration.
+  const { data: result, error: registerError } = await server.rpc("register_reviewed_supplier_source", {
+    p_actor_auth_id: identity.user.id,
+    p_review: { ...input.review, report_id: source.id, storage_path: source.storage_path, digest, size: file.size },
   });
-  if (insertError?.code === "23505") return json({ error: "ALREADY_REGISTERED" }, 409);
-  if (insertError) return json({ error: "UNAVAILABLE" }, 503);
+  if (registerError) return json({ error: "UNAVAILABLE" }, 503);
+  if (result === "ACCESS_DENIED") return json({ error: result }, 403);
+  if (result !== "REGISTERED") return json({ error: result || "REVIEW_CHANGED" }, 409);
   return json({ status: "REGISTERED" });
 });

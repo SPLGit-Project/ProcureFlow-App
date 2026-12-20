@@ -81,7 +81,7 @@ jobs:
             case "$path" in
               supabase/functions/download-supplier-source-report/*) source_change=true; source_base_changed=true ;;
               supabase/functions/review-supplier-source-report/*) source_change=true; source_review_changed=true ;;
-              supabase/migrations/20261218024200_supplier_source_reports.sql) source_change=true ;;
+              supabase/migrations/20261218024200_supplier_source_reports.sql|supabase/migrations/20261218030000_atomic_supplier_source_review.sql) source_change=true ;;
               .github/workflows/deploy-supabase.yml) ;;
               *) source_only=false ;;
             esac

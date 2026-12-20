@@ -16,6 +16,7 @@ async function request({ action, token = 'good', allowed = true, hash = sha, cha
     attachment_name: 'Fixture.xlsx', report_date: '2026-12-14', received_at: '2026-12-14T00:00:00Z',
     storage_path: 'private/fixture', ...sourcePatch };
   const server = {
+    rpc: async (_name, args) => { writes.push(args); return { data: duplicate ? 'ALREADY_REGISTERED' : 'REGISTERED', error: null }; },
     from(table) {
       const query = {
         select() { return query; }, eq() { return query; }, not() { return query; }, ilike() { return query; },
@@ -60,13 +61,17 @@ test('inspection returns the exact file without registering it', async () => {
   assert.deepEqual(new Uint8Array(await result.response.arrayBuffer()), bytes);
   assert.equal(result.writes.length, 0);
 });
-test('publication is paused before accessing storage or registering', async () => {
-  for (const options of [{}, { changed: true }, { duplicate: true }]) {
-    const result = await request({ ...options, action: 'publish' });
-    assert.equal(result.response.status, 503);
-    assert.equal(result.downloads, 0);
-    assert.equal(result.writes.length, 0);
-  }
+test('publication records the actual administrator and reviewed bytes', async () => {
+  const result = await request({ action: 'publish' });
+  assert.equal(result.response.status, 200); assert.equal(result.writes.length, 1);
+  assert.equal(result.writes[0].p_actor_auth_id, 'fixture-auth'); assert.equal(result.writes[0].p_review.digest, sha);
+  assert.equal(result.writes[0].p_review.report_id, report); assert.equal(result.writes[0].p_review.supplier_id, supplier);
+});
+test('changed files or duplicate publication are not registered', async () => {
+  const changed = await request({ action: 'publish', changed: true });
+  assert.equal(changed.response.status, 409); assert.equal(changed.writes.length, 0);
+  const duplicate = await request({ action: 'publish', duplicate: true });
+  assert.equal(duplicate.response.status, 409);
 });
 test('candidate list excludes mail and storage paths', async () => {
   const result = await request({ action: 'list' });
@@ -92,5 +97,5 @@ test('mismatched and unknown suppliers and do-not-use filenames cannot be publis
 });
 test('unknown report date is explicit and can be acknowledged without being invented', async () => {
   const result = await request({action:'publish', sourcePatch:{report_date:null}, reviewPatch:{report_date:null}});
-  assert.equal(result.response.status,200); assert.equal(result.writes[0].report_date,null);
+  assert.equal(result.response.status,200); assert.equal(result.writes[0].p_review.report_date,null);
 });
