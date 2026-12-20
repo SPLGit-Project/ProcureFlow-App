@@ -92,6 +92,7 @@ export default function SupplierSourceReports() {
         <div className="flex-1 min-h-0 overflow-y-auto pb-20 md:pb-0 space-y-4">
             <Link to="/reports" className="inline-block text-sm font-semibold text-blue-700 dark:text-blue-300">Back to Reports</Link>
             <PageHeader title="Supplier Source Files" subtitle="Download reviewed originals from supplier ingestion." />
+            <Link to="/reports/supplier-source-review" className="inline-block text-sm font-semibold text-blue-700 dark:text-blue-300">Review supplier files</Link>
             <section className="overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-nocturne">
                 <div className="p-4">
                     <label className="block text-sm font-semibold" htmlFor="supplier-source-filter">Supplier</label>
