@@ -4,7 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { useApp } from '../context/AppContext.tsx';
 import { Item, ItemPriceOption, POLineItem, PORequest, SpendCategory } from '../types.ts';
 import { clearDraft, readDraft, useDraftPersistence } from '../utils/draftStorage.ts';
-import { getSupplierOfferPrice } from '../utils/stockOffers.ts';
+import { getSupplierOfferPrice, resolveStockPool } from '../utils/stockOffers.ts';
 import { getSupplierScopedDraft } from '../utils/supplierDraft.ts';
 import { canonicalSupplierName, dedupeSuppliersForDisplay, isDefaultSupplier, findDefaultSupplier } from '../utils/suppliers.ts';
 import {
@@ -38,7 +38,7 @@ import PageHeader from './PageHeader';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import CustomerCategorySelector from './CustomerCategorySelector.tsx';
 import CustomerCategoryBadge from './CustomerCategoryBadge.tsx';
-import { getDefaultItemPriceOption, normalizeItemPriceOptions } from '../utils/itemPricing.ts';
+import { getSupplierItemPriceOptions, normalizeItemPriceOptions } from '../utils/itemPricing.ts';
 import { useSubmitGuard } from '../utils/useSubmitGuard.ts';
 import { calculateLinePricing, calculatePOTotals, formatCurrency } from '../utils/taxCalculations.ts';
 
@@ -87,6 +87,7 @@ type POCreateCatalogItem = Item & {
   supplierSku: string;
   supplierCode: string;
   price: number;
+  priceKnown: boolean;
   effectiveStock: number;
   isMapped: boolean;
 };
@@ -377,21 +378,17 @@ const POCreate = () => {
     const mappedItems = effectiveItems.map(internalItem => {
         let supplierSku = 'N/A';
         let supplierCode = 'N/A';
-        const priceOptions = normalizeItemPriceOptions(internalItem);
-        const defaultPriceOption = getDefaultItemPriceOption({ ...internalItem, priceOptions });
-        const cleanMasterUnitPrice = (internalItem.unitPrice && internalItem.unitPrice > 0 && internalItem.unitPrice < 500) ? internalItem.unitPrice : 0;
         let estimatedPrice = selectedSupplierId ? getSupplierOfferPrice(internalItem, selectedSupplierId, suppliers, mappings || [], stockSnapshots || []) : 0;
         let effectiveStock = 0;
+        let priceKnown = false;
         let isMapped = false;
 
         if (selectedSupplierId && mappings) {
-             const targetSupplier = suppliers.find(s => s.id === selectedSupplierId);
-             const targetCanonical = targetSupplier ? canonicalSupplierName(targetSupplier.name) : '';
-             const equivalentSupplierIds = targetCanonical
-                 ? suppliers.filter(s => canonicalSupplierName(s.name) === targetCanonical).map(s => s.id)
-                 : [selectedSupplierId];
-
-             const mapping = mappings.find(m => equivalentSupplierIds.includes(m.supplierId) && m.productId === internalItem.id && m.mappingStatus === 'CONFIRMED');
+             const { mapping, snapshot, hasConflict, hasPriceConflict } = resolveStockPool(
+                 internalItem.id, selectedSupplierId, suppliers, mappings, stockSnapshots || [], internalItem
+             );
+             const sourcePrice = snapshot?.sellPrice ?? snapshot?.unitPrice;
+             priceKnown = !hasConflict && !hasPriceConflict && sourcePrice != null && Number.isFinite(Number(sourcePrice)) && Number(sourcePrice) >= 0;
              
              if (mapping) {
                  isMapped = true;
@@ -403,13 +400,21 @@ const POCreate = () => {
              }
         }
 
+        const selectedSupplier = suppliers.find(s => s.id === selectedSupplierId);
+        const canonical = selectedSupplier ? canonicalSupplierName(selectedSupplier.name) : '';
+        const supplierIds = new Set(
+            canonical ? suppliers.filter(s => canonicalSupplierName(s.name) === canonical).map(s => s.id) : [selectedSupplierId]
+        );
+        const priceOptions = getSupplierItemPriceOptions(internalItem, supplierIds, estimatedPrice, priceKnown);
+
         return {
             ...internalItem,
-            priceOptions: [{ id: 'supplier-current', label: 'Current Supplier', price: estimatedPrice, isDefault: true, activeFlag: true }],
-            priceOptionCount: 1,
+            priceOptions,
+            priceOptionCount: priceOptions.length,
             supplierSku,
             supplierCode, 
             price: estimatedPrice,
+            priceKnown,
             effectiveStock,
             isMapped
         };
@@ -435,6 +440,11 @@ const POCreate = () => {
     if (!matchedCatalogItem) return;
 
     hasHandledUrlItemRef.current = true;
+    if (!matchedCatalogItem.priceKnown) {
+        openItemDetail(matchedCatalogItem);
+        setModalQuantity(Math.max(1, isNaN(urlQty) ? 1 : urlQty));
+        return;
+    }
     const upq = matchedCatalogItem.cartonQty || (matchedCatalogItem as any).upq || 1;
     const unitPrice = (matchedCatalogItem as any).price ?? matchedCatalogItem.unitPrice ?? 0;
     const safeQty = Math.max(1, isNaN(urlQty) ? 1 : urlQty);
@@ -621,7 +631,7 @@ const POCreate = () => {
       const defaultOption = effectiveOptions.find(opt => opt.isDefault) || effectiveOptions[0];
       setModalPriceOptions(effectiveOptions);
       setModalPriceOptionId(defaultOption?.id || '');
-      setModalPrice((defaultOption?.price ?? item.price ?? 0).toString());
+      setModalPrice(item.priceKnown ? (defaultOption?.price ?? item.price).toString() : '');
       setModalUpq(item.upq || 1);
   };
 
@@ -635,7 +645,7 @@ const POCreate = () => {
       const selectedPriceOptionId = selectedPriceOption?.id || modalPriceOptionId || undefined;
       const selectedPriceOptionLabel = selectedPriceOption?.label || undefined;
       
-      if (qty <= 0) return;
+      if (qty <= 0 || modalPrice.trim() === '' || !Number.isFinite(Number(modalPrice)) || Number(modalPrice) < 0) return;
 
       const pricing = calculateLinePricing(qty, price, 'GST', 10.0);
 
@@ -1426,7 +1436,7 @@ const POCreate = () => {
                        
                        <div className="flex items-center gap-4 shrink-0">
                            <div className="text-right">
-                               <span className="block text-sm font-bold text-gray-900 dark:text-white">${item.price.toFixed(2)}</span>
+                               <span className="block text-sm font-bold text-gray-900 dark:text-white">{item.priceKnown ? `$${item.price.toFixed(2)}` : 'Price unavailable'}</span>
                                {item.priceOptionCount > 1 && (
                                    <span className="block text-[10px] font-bold text-blue-600 dark:text-blue-400">{item.priceOptionCount} price options</span>
                                )}
@@ -1554,13 +1564,13 @@ const POCreate = () => {
                                         setModalPriceOptionId(nextId);
                                         const nextOption = modalPriceOptions.find(opt => opt.id === nextId);
                                         if (nextOption) {
-                                            setModalPrice(nextOption.price.toString());
+                                            setModalPrice(nextOption.id === 'supplier-current' && !selectedDetailItem.priceKnown ? '' : nextOption.price.toString());
                                         }
                                     }}
                                 >
                                     {modalPriceOptions.map(option => (
-                                        <option key={option.id} value={option.id}>
-                                            {option.label} - ${option.price.toFixed(2)}
+                                        <option key={option.id} value={option.id} disabled={option.provenance === 'legacy_unverified'}>
+                                            {option.label}{option.id === 'supplier-current' && !selectedDetailItem.priceKnown ? '' : ` - $${option.price.toFixed(2)}`}
                                         </option>
                                     ))}
                                 </select>
@@ -1646,6 +1656,7 @@ const POCreate = () => {
                         <button
                             type="button"
                             onClick={handleModalAdd}
+                            disabled={modalPrice.trim() === '' || !Number.isFinite(Number(modalPrice)) || Number(modalPrice) < 0}
                             className="btn-primary w-full justify-center flex items-center gap-2"
                         >
                             <Plus size={18} /> Add to Order

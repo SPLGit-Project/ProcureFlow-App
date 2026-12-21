@@ -15,9 +15,11 @@ export interface ReservationTimeRemaining {
 
 export interface StockBreakdown {
     supplierSku: string;
+    sourceSupplierSku?: string;
     snapshotDate: string;
     rawSnapshotQty: number;
     packConversionFactor: number;
+    cartonQty?: number | null;
     baseAvailableUnits: number;
     reservedUnits: number;
     committedUnits: number;
@@ -214,9 +216,11 @@ export function calculateItemRunningStock(
 
     return {
         supplierSku: latestSnapshot?.supplierSku || mapping?.supplierSku || '',
+        sourceSupplierSku: latestSnapshot?.sourceSupplierSku,
         snapshotDate: latestSnapshot?.snapshotDate || '',
         rawSnapshotQty,
         packConversionFactor: conversionFactor,
+        cartonQty: pool.cartonQty,
         baseAvailableUnits,
         reservedUnits,
         committedUnits,

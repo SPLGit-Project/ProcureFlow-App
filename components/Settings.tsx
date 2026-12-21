@@ -243,7 +243,7 @@ const Settings = () => {
     emailIngestionQueue, refreshEmailIngestionQueue, updateEmailIngestionItem, claimEmailIngestionItem, downloadInboxAttachment,
     // Actions
     createPO, addSnapshot, importStockSnapshot, importMasterProducts, runDataBackfill, refreshAvailability,
-    mappings, generateMappings, updateMapping, deleteMapping, syncItemsFromSnapshots,
+    mappings, generateMappings, updateMapping: applyMapping, deleteMapping: applyMappingDeletion, mappingRefreshError, mappingSyncPending, retryMappingRefresh, syncItemsFromSnapshots,
     // New Admin Caps
     getItemFieldRegistry, runAutoMapping, getMappingQueue,  upsertProductMaster, reloadData, updateProfile, sendWelcomeEmail, resendWelcomeEmail, archiveUser, reinstateUser, searchDirectory,
     archiveItem, getAuditLogs,
@@ -264,10 +264,10 @@ const Settings = () => {
   );
 
 
-    const handleWizardSave = async (itemData: Partial<Item>) => {
+    const handleWizardSave = async (itemData: Partial<Item>, updatePrice = false) => {
         try {
             if (editingItem) {
-                await updateItem({ ...editingItem, ...itemData });
+                await updateItem({ ...editingItem, ...itemData }, updatePrice);
                 success('Item updated successfully');
             } else {
                 // Ensure new items have a UUID
@@ -289,6 +289,19 @@ const Settings = () => {
 
   // Data Loading
   const { toasts, dismissToast, success, error, warning } = useToast();
+  const updateMapping = async (mapping: SupplierProductMap): Promise<boolean> => {
+      if (mappingRefreshError) { warning(mappingRefreshError); return false; }
+      const result = await applyMapping(mapping);
+      if (result.status !== 'applied') { warning(result.message || 'Mapping was saved, but refresh failed.'); return false; }
+      return true;
+  };
+  const deleteMapping = async (id: string): Promise<boolean> => {
+      if (mappingRefreshError) { warning(mappingRefreshError); return false; }
+      const result = await applyMappingDeletion(id);
+      if (result.status !== 'applied') { warning(result.message || 'Mapping was deleted, but refresh failed.'); return false; }
+      return true;
+  };
+
   const [resendingUserId, setResendingUserId] = useState<string | null>(null);
   const [showArchivedPanel, setShowArchivedPanel] = useState(false);
   const [managingAccessUserId, setManagingAccessUserId] = useState<string | null>(null);
@@ -675,7 +688,7 @@ const Settings = () => {
       if (!item) return;
       
       const updated = { ...item, [field]: value };
-      await updateItem(updated);
+      await updateItem(updated, field === 'unitPrice');
   };
 
   // --- Snapshot Form State ---
@@ -1346,7 +1359,11 @@ const Settings = () => {
 
       await importStockSnapshot(supplier.id, importDateValue, fullSnapshots);
       const mappingResults = await runAutoMapping(supplier.id);
-      await refreshAvailability();
+      if (mappingResults.status !== 'applied') {
+          warning(mappingResults.message || 'Auto-mapping refresh is incomplete.');
+          return { recordsImported: fullSnapshots.length, mappingResults };
+      }
+      // Auto-mapping already recalculates against its freshly read mappings and items.
       await reloadData();
 
       if (options?.showStats !== false) {
@@ -1585,6 +1602,7 @@ const Settings = () => {
                       detectedSupplierName: detectedSupplier.name,
                       reportDate: parsed.reportDate,
                       rowsImported: result.recordsImported,
+                      error: result.mappingResults.status !== 'applied' ? result.mappingResults.message : null,
                       processedAt: new Date().toISOString()
                   });
                   processed++;
@@ -1645,11 +1663,12 @@ const Settings = () => {
   // never has to leave the mapping screen.
   const handleCreateAndMapItem = async (itemData: Partial<Item>) => {
       if (!mappingSource) return;
+      if (mappingRefreshError) { warning(mappingRefreshError); return; }
       const newItem = { ...itemData, id: itemData.id || crypto.randomUUID() } as Item;
       await addItem(newItem);
 
       const existingMapping = mappings.find(m => m.supplierId === mappingSource.supplierId && m.supplierSku === mappingSource.supplierSku);
-      await updateMapping({
+      const mappingRefreshed = await updateMapping({
           id: existingMapping?.id || uuidv4(),
           supplierId: mappingSource.supplierId,
           supplierSku: mappingSource.supplierSku,
@@ -1667,6 +1686,7 @@ const Settings = () => {
               ]
           }
       } as any);
+      if (!mappingRefreshed) return;
 
       const mappedSku = mappingSource.supplierSku;
       setIsAddItemFromMapOpen(false);
@@ -1891,7 +1911,7 @@ const Settings = () => {
   const confirmGuidedCandidate = async (candidate?: MappingCandidate) => {
       if (!currentGuidedMapping || !candidate) return;
       const changedItem = candidate.item.id !== currentGuidedMapping.productId;
-      await updateMapping({
+      const mappingRefreshed = await updateMapping({
           ...currentGuidedMapping,
           productId: candidate.item.id,
           mappingStatus: 'CONFIRMED',
@@ -1905,6 +1925,7 @@ const Settings = () => {
               ]
           } : currentGuidedMapping.mappingJustification
       } as SupplierProductMap);
+      if (!mappingRefreshed) return;
       success(`Mapped ${currentGuidedMapping.supplierSku} to ${candidate.item.name}.`);
       moveToNextGuidedMapping();
   };
@@ -1936,7 +1957,7 @@ const Settings = () => {
           }
       };
 
-      await updateMapping(mappingPayload);
+      if (!await updateMapping(mappingPayload)) return;
 
       setNotMappedTarget(null);
       setNotMappedReason('Not used by this business');
@@ -2989,7 +3010,7 @@ const Settings = () => {
           supplierId: itemForm.supplierId || '',
           activeFlag: true
       }; 
-      editingItem ? updateItem(newItem) : addItem(newItem); 
+      editingItem ? updateItem(newItem, newItem.unitPrice !== editingItem.unitPrice) : addItem(newItem); 
       setIsItemFormOpen(false); 
   };
 
@@ -4053,6 +4074,9 @@ if __name__ == "__main__":
                   <p className="text-sm text-secondary dark:text-gray-400 mt-1">
                       Ingest supplier inventory, review supplier items, and save confirmed mappings as memory for future uploads.
                   </p>
+                  {mappingRefreshError && <div role="alert" className="mt-3 text-sm text-amber-700">
+                      {mappingRefreshError} <button type="button" className="underline font-semibold" onClick={() => void retryMappingRefresh()}>{mappingSyncPending ? 'Retry item sync and refresh' : 'Retry refresh'}</button>
+                  </div>}
               </div>
 
               {/* Sub Tabs */}
@@ -4136,6 +4160,7 @@ if __name__ == "__main__":
                           {['SUPPLIER_ITEMS', 'CONFIRMED', 'MEMORY'].includes(mappingSubTab) && (
                               <button
                                   type="button"
+                                  disabled={!!mappingRefreshError}
                                   title="Recalculate product availability from confirmed mappings and the latest supplier stock rows"
                                   onClick={() => refreshAvailability().then(() => alert('Availability recalculated from confirmed mappings.'))}
                                   className="text-secondary hover:text-[var(--color-brand)] text-xs font-bold flex items-center gap-1 transition-colors"
@@ -4144,12 +4169,13 @@ if __name__ == "__main__":
                               </button>
                           )}
                           {['SUPPLIER_ITEMS', 'PROPOSED'].includes(mappingSubTab) && (
-                              <button type="button" onClick={async () => {
+                              <button type="button" disabled={!!mappingRefreshError} onClick={async () => {
                                   const targetSuppliers = mappingSupplierId ? visibleSuppliers.filter(s => s.id === mappingSupplierId) : visibleSuppliers;
                                   if (!globalThis.confirm(`Run Auto-Match for ${mappingSupplierId ? selectedMappingSupplier?.name : 'all suppliers'}? This uses confirmed memory first, then code matching, text similarity, and ambiguity checks.`)) return;
                                   const results = [];
                                   for (const s of targetSuppliers) {
                                       const res = await runAutoMapping(s.id);
+                                      if (res.status !== 'applied') { warning(res.message || 'Auto-mapping refresh is incomplete.'); return; }
                                       results.push(`${s.name}: +${res.confirmed} Confirmed, +${res.proposed} Proposed`);
                                   }
                                   alert(results.join('\n'));
@@ -4163,7 +4189,7 @@ if __name__ == "__main__":
                                        const highConf = mappingReviewStats.highConfidence;
                                        if (!globalThis.confirm(`Confirm all ${highConf.length} high-confidence (>=90%) mappings?`)) return;
                                        for (const m of highConf) {
-                                           await updateMapping({ ...m, mappingStatus: 'CONFIRMED' });
+                                           if (!await updateMapping({ ...m, mappingStatus: 'CONFIRMED' })) return;
                                        }
                                        alert(`Successfully confirmed ${highConf.length} mappings.`);
                                    }}
@@ -4436,7 +4462,7 @@ if __name__ == "__main__":
                                               <div className="flex justify-center gap-2">
                                                   {map.mappingStatus === 'PROPOSED' && (
                                                       <>
-                                                          <button type="button" onClick={() => updateMapping({ ...map, mappingStatus: 'CONFIRMED' }).then(() => alert('Confirmed'))} className="icon-btn-green" title="Confirm"><CheckCircle2 size={18}/></button>
+                                                          <button type="button" onClick={() => updateMapping({ ...map, mappingStatus: 'CONFIRMED' }).then(refreshed => { if (refreshed) alert('Confirmed'); })} className="icon-btn-green" title="Confirm"><CheckCircle2 size={18}/></button>
                                                           <button type="button" onClick={() => { setNotMappedTarget(map); setNotMappedReason('No longer required'); }} className="icon-btn-red" title="Mark as not mapped"><MinusCircle size={18}/></button>
                                                           <button type="button" onClick={() => {
                                                               const snapshot = stockSnapshots.find(s => s.supplierId === map.supplierId && s.supplierSku === map.supplierSku);
@@ -6080,7 +6106,8 @@ if __name__ == "__main__":
                                                                 ...candidate.reasons.map(r => ({ type: 'RULE_MATCH', score: candidate.score, detail: r }))
                                                             ]
                                                         },
-                                                    } as any).then(() => {
+                                                    } as any).then(refreshed => {
+                                                        if (!refreshed) return;
                                                         setIsManualMapOpen(false);
                                                         setMappingSource(null);
                                                         setItemSearch('');

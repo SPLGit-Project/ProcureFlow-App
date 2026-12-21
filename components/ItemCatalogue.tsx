@@ -12,15 +12,17 @@ import {
 import PageHeader from './PageHeader';
 import { generateItemCode } from '../utils/itemNameGenerator';
 import { buildCatalogueWorkbook } from '../utils/itemCatalogueExport.ts';
-import { groupCatalogueItems, type CatalogueSupplierLink } from '../utils/itemCatalogueSupplierGroups.ts';
 import { dateForLastOrdered, formatLastOrdered, matchesLastOrdered, compareLastOrdered, type LastOrderedFilter } from '../utils/catalogueLastOrdered.ts';
+import { getCatalogueGroupSupplierId, groupCatalogueItems } from '../utils/itemCatalogueSupplierGroups.ts';
 import { catalogueHistoryScope, scopedCatalogueHistory, type CatalogueHistory } from '../utils/catalogueHistoryScope.ts';
 import { getCanonicalSupplierMap } from '../utils/suppliers.ts';
+import { getKnownPoolPrice } from '../utils/supplierOfferPrice.ts';
+import { catalogueStockPoolLookup, type CatalogueSupplierMapping } from '../utils/catalogueStockPools.ts';
 import { ItemWizard } from './ItemWizard.tsx';
 import { EntityAuditPanel } from './EntityAuditPanel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { ToastContainer, useToast } from './ToastNotification';
-import { Item, ItemPriceOption } from '../types.ts';
+import type { Item, ItemPriceOption } from '../types.ts';
 
 // ── Raw DB row type (snake_case from Supabase) ────────────────────────────────
 
@@ -73,7 +75,7 @@ const EXPORT_COLUMNS: { key: keyof ItemRow; label: string }[] = [
   { key: 'sap_item_code_raw', label: 'SAP Code' },
   { key: 'uom', label: 'UOM' },
   { key: 'upq', label: 'UPQ' },
-  { key: 'unit_price', label: 'Unit Price' },
+  { key: 'unit_price', label: 'Catalogue Unit Price' },
   { key: 'min_level', label: 'Min Level' },
   { key: 'max_level', label: 'Max Level' },
 ];
@@ -227,6 +229,10 @@ function SmartPriceCell({ item }: { item: ItemRow }) {
   );
 }
 
+function SupplierPriceCell({ price }: { price: number | null }) {
+  return <div className="text-xs"><span className="font-semibold">{price == null ? 'Price unavailable' : `$${price.toFixed(2)}`}</span><p className="text-gray-400 text-[10px]">{price == null ? 'No verified supplier price' : 'Supplier stock report'}</p></div>;
+}
+
 function doesItemMatchSearch(item: ItemRow, rawQuery: string): boolean {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
@@ -312,14 +318,14 @@ function doesItemMatchSearch(item: ItemRow, rawQuery: string): boolean {
 }
 
 type TabType = 'all' | 'workflow' | 'legacy';
-type SupplierLinks = { status: 'loading' | 'error' } | { status: 'ready'; links: CatalogueSupplierLink[] };
+type SupplierLinks = ({ status: 'loading' | 'error' } | { status: 'ready'; links: CatalogueSupplierMapping[] }) & { key?: string };
 
-async function loadConfirmedSupplierLinks(signal: AbortSignal): Promise<CatalogueSupplierLink[]> {
-  const links: CatalogueSupplierLink[] = [];
+async function loadConfirmedSupplierLinks(signal: AbortSignal): Promise<CatalogueSupplierMapping[]> {
+  const links: CatalogueSupplierMapping[] = [];
   let lastId: string | undefined;
   while (!signal.aborted) {
     let query = supabase.from('supplier_product_map')
-      .select('id, product_id, supplier_id')
+      .select('id, product_id, supplier_id, supplier_sku, supplier_customer_stock_code, match_priority, pack_conversion_factor, mapping_method, confidence_score, updated_at, manual_override')
       .eq('mapping_status', 'CONFIRMED')
       .order('id')
       .limit(500)
@@ -332,6 +338,19 @@ async function loadConfirmedSupplierLinks(signal: AbortSignal): Promise<Catalogu
     lastId = data[data.length - 1].id;
   }
   return links;
+}
+
+type CatalogueCarton = { groupId: string; supplier: string; size: number | null };
+
+function CatalogueCartonSize({ cartons, groupId }: { cartons?: CatalogueCarton[]; groupId: string }) {
+  if (groupId !== 'flat') return cartons?.find(carton => carton.groupId === groupId)?.size?.toLocaleString() ?? '—';
+  if (!cartons?.some(carton => carton.size != null)) return '—';
+  if (cartons.length === 1) return cartons[0].size?.toLocaleString() ?? '—';
+  return cartons.map(carton => (
+    <span key={carton.groupId} className="block">
+      {carton.supplier}: {carton.size?.toLocaleString() ?? '—'}
+    </span>
+  ));
 }
 
 // ── Stat card ──────────────────────────────────────────────────────────────────
@@ -406,10 +425,15 @@ export default function ItemCatalogue() {
     attributeOptions,
     upsertAttributeOption,
     items: contextItems,
+    stockSnapshots,
     currentUser,
     authSessionId,
     activeSiteIds,
     isLoadingData,
+    mappingRefreshError,
+    mappingSyncPending,
+    retryMappingRefresh,
+    mappings,
   } = useApp();
   const { toasts, dismissToast, success, error: showError } = useToast();
 
@@ -421,6 +445,10 @@ export default function ItemCatalogue() {
   const [groupBySupplier, setGroupBySupplier] = useState(false);
   const [supplierLinks, setSupplierLinks] = useState<SupplierLinks>({ status: 'loading' });
   const [supplierLinksRetry, setSupplierLinksRetry] = useState(0);
+  const supplierLinkKey = JSON.stringify([currentUser?.id, authSessionId, mappingRefreshError,
+    mappings.map(m => [m.id,m.productId,m.supplierId,m.supplierSku,m.supplierCustomerStockCode,m.mappingStatus,m.matchPriority,m.packConversionFactor,m.mappingMethod,m.confidenceScore,m.updatedAt,m.manualOverride,m.internalSku])]);
+  const activeSupplierLinks: SupplierLinks = supplierLinks.key === supplierLinkKey ? supplierLinks : { status: 'loading' };
+
   const [isExporting, setIsExporting] = useState(false);
   const exportRequest = useRef<AbortController | null>(null);
 
@@ -551,12 +579,20 @@ export default function ItemCatalogue() {
         from += step;
       }
 
-      const { data: workflowData, error: workflowErr } = await supabase
-        .from('item_requests')
-        .select('resulting_item_id')
-        .not('resulting_item_id', 'is', null);
-
-      if (workflowErr) throw workflowErr;
+      const workflowData: { resulting_item_id: string }[] = [];
+      let workflowOffset = 0;
+      while (true) {
+        const { data, error } = await supabase
+          .from('item_requests')
+          .select('id, resulting_item_id')
+          .not('resulting_item_id', 'is', null)
+          .order('id')
+          .range(workflowOffset, workflowOffset + 999);
+        if (error) throw error;
+        workflowData.push(...(data ?? []));
+        if (!data || data.length < 1000) break;
+        workflowOffset += 1000;
+      }
 
       setItems(allItems as unknown as ItemRow[]);
       setWorkflowItemIds(
@@ -573,19 +609,23 @@ export default function ItemCatalogue() {
   useEffect(() => { loadData(); }, [loadData]);
 
   useEffect(() => {
-    if (!groupBySupplier || isLoading) return;
+    if (isLoading || mappingRefreshError) return;
     const controller = new AbortController();
-    setSupplierLinks({ status: 'loading' });
+    setSupplierLinks({ status: 'loading', key: supplierLinkKey });
     loadConfirmedSupplierLinks(controller.signal).then(
       links => {
-        if (!controller.signal.aborted) setSupplierLinks({ status: 'ready', links });
+        if (!controller.signal.aborted) setSupplierLinks({ status: 'ready', links, key: supplierLinkKey });
       },
       () => {
-        if (!controller.signal.aborted) setSupplierLinks({ status: 'error' });
+        if (!controller.signal.aborted) setSupplierLinks({ status: 'error', key: supplierLinkKey });
       },
     );
     return () => controller.abort();
-  }, [currentUser?.id, groupBySupplier, isLoading, items, supplierLinksRetry]);
+  }, [isLoading, mappingRefreshError, supplierLinkKey, supplierLinksRetry]);
+
+  useEffect(() => {
+    if (mappingRefreshError) exportRequest.current?.abort();
+  }, [mappingRefreshError]);
 
   // ── Derived filter options (from full unfiltered list) ────────────────────
 
@@ -677,11 +717,46 @@ export default function ItemCatalogue() {
     filterRfid, filterMinPrice, filterMaxPrice, filterMinGsm, filterMaxGsm,
   ]);
 
-  const supplierGroups = useMemo(() => (
-    groupBySupplier && !isLoadingData && supplierLinks.status === 'ready'
-      ? groupCatalogueItems(filtered, supplierLinks.links, getCanonicalSupplierMap(suppliers))
+  const resolvedSupplierGroups = useMemo(() => (
+    !isLoadingData && activeSupplierLinks.status === 'ready'
+      ? groupCatalogueItems(filtered, activeSupplierLinks.links, getCanonicalSupplierMap(suppliers))
       : null
-  ), [filtered, groupBySupplier, isLoadingData, supplierLinks, suppliers]);
+  ), [filtered, isLoadingData, activeSupplierLinks, suppliers]);
+  const supplierGroups = groupBySupplier ? resolvedSupplierGroups : null;
+  const supplierPrices = useMemo(() => {
+    const prices = new Map<string, number | null>();
+    if (!resolvedSupplierGroups || supplierLinks.status !== 'ready') return prices;
+    const lookup = catalogueStockPoolLookup(items, supplierLinks.links, suppliers, stockSnapshots);
+    for (const group of resolvedSupplierGroups.groups) {
+      const supplierId = getCatalogueGroupSupplierId(group.id);
+      for (const item of group.items) {
+        const stock = supplierId ? lookup(item.id, supplierId) : null;
+        const price = stock && supplierId
+          ? getKnownPoolPrice(stock.pool)
+          : null;
+        prices.set(`${group.id}:${item.id}`, price);
+      }
+    }
+    return prices;
+  }, [items, resolvedSupplierGroups, supplierLinks, suppliers, stockSnapshots]);
+  const cartonsByItemId = useMemo(() => {
+    const result = new Map<string, CatalogueCarton[]>();
+    if (mappingRefreshError || !resolvedSupplierGroups || activeSupplierLinks.status !== 'ready' || !stockSnapshots.length) return result;
+    const lookupPool = catalogueStockPoolLookup(items, activeSupplierLinks.links, suppliers, stockSnapshots);
+    for (const group of resolvedSupplierGroups.groups) {
+      const supplierId = getCatalogueGroupSupplierId(group.id);
+      for (const item of group.items) {
+        const cartons = result.get(item.id) ?? [];
+        cartons.push({
+          groupId: group.id,
+          supplier: group.name,
+          size: supplierId ? lookupPool(item.id, supplierId)?.pool.cartonQty ?? null : null,
+        });
+        result.set(item.id, cartons);
+      }
+    }
+    return result;
+  }, [items, resolvedSupplierGroups, stockSnapshots, activeSupplierLinks, suppliers, mappingRefreshError]);
   const catalogueSections = supplierGroups?.groups ?? [{ id: 'flat', name: null, items: filtered }];
   const visibleItemCount = supplierGroups?.uniqueItemCount ?? filtered.length;
 
@@ -720,7 +795,7 @@ export default function ItemCatalogue() {
   // ── Export ────────────────────────────────────────────────────────────────
 
   const handleExport = async () => {
-    if (exportRequest.current || isLoading || isLoadingData || lastOrdered.status !== 'ready') return;
+    if (exportRequest.current || isLoading || isLoadingData || mappingRefreshError || activeSupplierLinks.status !== 'ready' || lastOrdered.status !== 'ready') return;
     const controller = new AbortController();
     const exportScopeKey = historyScopeKey;
     const isCurrent = () => !controller.signal.aborted && currentHistoryScope.current === exportScopeKey;
@@ -728,10 +803,12 @@ export default function ItemCatalogue() {
     setIsExporting(true);
 
     try {
-      const links = filtered.length ? await loadConfirmedSupplierLinks(controller.signal) : [];
-      if (!isCurrent()) return;
-      // The app's initial catalogue load can fall back to an empty supplier directory.
-      const supplierDirectory = filtered.length && !suppliers.length ? await db.getSuppliers() : suppliers;
+      // Export only after the full supplier, mapping and snapshot reads complete.
+      const [links, supplierDirectory, snapshots] = await Promise.all([
+        filtered.length ? loadConfirmedSupplierLinks(controller.signal) : [],
+        filtered.length ? db.getSuppliers() : [],
+        filtered.length ? db.getStockSnapshots() : [],
+      ]);
       if (!isCurrent()) return;
 
       const data = filtered.map(item => {
@@ -748,7 +825,14 @@ export default function ItemCatalogue() {
         return { id: item.id, supplier_id: item.supplier_id, fields };
       });
       const columns = [...EXPORT_COLUMNS.map(col => col.label), 'Proposed MD Code', 'Source', 'Last Ordered'];
-      const workbook = buildCatalogueWorkbook(data, columns, links, getCanonicalSupplierMap(supplierDirectory));
+      const lookupPool = catalogueStockPoolLookup(items, links, supplierDirectory, snapshots);
+      const workbook = buildCatalogueWorkbook(data, columns, links, getCanonicalSupplierMap(supplierDirectory), (itemId, supplierId) => {
+        const stock = lookupPool(itemId, supplierId);
+        if (!stock?.pool.mapping || !stock.pool.snapshot) return null;
+        // Use only the confirmed supplier report. The catalogue price is exported separately.
+        const unitPrice = getKnownPoolPrice(stock.pool);
+        return { cartonSize: stock.pool.cartonQty, unitPrice };
+      });
       if (!isCurrent()) return;
       XLSX.writeFile(workbook, `Item_Catalogue_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
       success('Catalogue exported successfully');
@@ -803,10 +887,12 @@ export default function ItemCatalogue() {
     }
   };
 
-  const handleWizardSave = async (itemData: Partial<Item>) => {
+  const handleWizardSave = async (itemData: Partial<Item>, updatePrice = false) => {
     if (!editingItem) return;
     try {
-      await updateItem({ ...toItem(editingItem), ...itemData });
+      const original = contextItems.find(item => item.id === editingItem.id);
+      if (!original) throw new Error('Full item details are unavailable. Refresh and try again.');
+      await updateItem({ ...original, ...itemData }, updatePrice);
       success('Item updated successfully');
       setEditingItem(null);
       await Promise.all([loadData(true), reloadData(true)]);
@@ -908,7 +994,7 @@ export default function ItemCatalogue() {
 
           <button
             onClick={handleExport}
-            disabled={isExporting || isLoading || isLoadingData || lastOrdered.status !== 'ready'}
+            disabled={isExporting || isLoading || isLoadingData || !!mappingRefreshError || activeSupplierLinks.status !== 'ready' || lastOrdered.status !== 'ready'}
             aria-busy={isExporting}
             className="flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest text-gray-500 bg-white dark:bg-nocturne border border-gray-100 dark:border-gray-800 rounded-xl hover:bg-gray-50 dark:hover:bg-white/5 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
           >
@@ -1242,7 +1328,6 @@ export default function ItemCatalogue() {
                 type="button"
                 aria-pressed={groupBySupplier === grouped}
                 onClick={() => {
-                  if (grouped && !groupBySupplier) setSupplierLinks({ status: 'loading' });
                   setGroupBySupplier(grouped);
                 }}
                 className="rounded-lg px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 aria-pressed:bg-gray-900 aria-pressed:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-800 dark:text-gray-200 dark:hover:bg-white/10 dark:aria-pressed:bg-gray-100 dark:aria-pressed:text-gray-900 dark:focus-visible:outline-white"
@@ -1252,6 +1337,12 @@ export default function ItemCatalogue() {
             ))}
           </div>
           <p className="basis-full text-xs text-gray-500">Last Ordered uses completed receipts for requests you can view in the selected sites.</p>
+          {mappingRefreshError && <div role="alert" className="basis-full text-xs text-amber-700">
+            {mappingRefreshError} <button type="button" className="underline font-semibold" onClick={() => void retryMappingRefresh()}>{mappingSyncPending ? 'Retry item sync and refresh' : 'Retry refresh'}</button>
+          </div>}
+          {!mappingRefreshError && activeSupplierLinks.status === 'error' && <div role="alert" className="basis-full text-xs text-amber-700">
+            Supplier links could not be refreshed. <button type="button" className="underline font-semibold" onClick={() => setSupplierLinksRetry(value => value + 1)}>Retry</button>
+          </div>}
           {lastOrdered.status === 'error' && <div role="alert" className="basis-full text-xs text-red-600">
             Last Ordered is unavailable for the selected sites.
             <button type="button" onClick={() => setLastOrderedRetry(value => value + 1)} className="ml-2 underline font-semibold">Retry</button>
@@ -1297,9 +1388,9 @@ export default function ItemCatalogue() {
               </button>
             )}
           </div>
-        ) : groupBySupplier && (isLoadingData || supplierLinks.status !== 'ready') ? (
+        ) : groupBySupplier && (isLoadingData || activeSupplierLinks.status !== 'ready') ? (
           <div className="px-6 py-8 text-sm text-gray-600 dark:text-gray-300">
-            {isLoadingData || supplierLinks.status === 'loading' ? (
+            {isLoadingData || activeSupplierLinks.status === 'loading' ? (
               <p role="status">Loading supplier groups…</p>
             ) : (
               <>
@@ -1414,8 +1505,12 @@ export default function ItemCatalogue() {
                             {attrs || displayWeight || 'Standard specs'}
                           </span>
                           <div className="shrink-0">
-                            <SmartPriceCell item={item} />
+                            {groupBySupplier ? <SupplierPriceCell price={supplierPrices.get(`${section.id}:${item.id}`) ?? null} /> : <SmartPriceCell item={item} />}
                           </div>
+                        </div>
+                        <div className="text-xs text-gray-600 dark:text-gray-400">
+                          <span className="font-semibold">Carton Size</span>{' '}
+                          <CatalogueCartonSize cartons={cartonsByItemId.get(item.id)} groupId={section.id} />
                         </div>
                       </div>
                     );
@@ -1434,6 +1529,7 @@ export default function ItemCatalogue() {
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">Pool / Catalogue</th>
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">Attributes</th>
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800">Weight</th>
+                  <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800" title="Units per supplier carton">Carton Size</th>
                   <th className="px-4 py-3 font-black border-b border-gray-100 dark:border-gray-800" aria-sort={lastOrderedSort === 'asc' ? 'ascending' : lastOrderedSort === 'desc' ? 'descending' : 'none'}>
                     <button type="button" disabled={lastOrdered.status !== 'ready'} onClick={() => setLastOrderedSort(value => value === 'asc' ? 'desc' : 'asc')}>Last Ordered {lastOrderedSort === 'asc' ? '↑' : lastOrderedSort === 'desc' ? '↓' : ''}</button>
                   </th>
@@ -1449,7 +1545,7 @@ export default function ItemCatalogue() {
                 <tbody key={section.id} className="divide-y divide-gray-50 dark:divide-gray-800/50">
                   {section.name && (
                     <tr>
-                      <th scope="rowgroup" colSpan={11} className="border-y border-gray-100 bg-gray-50 p-0 text-left text-sm font-semibold text-gray-800 dark:border-gray-800 dark:bg-white/5 dark:text-gray-100">
+                      <th scope="rowgroup" colSpan={12} className="border-y border-gray-100 bg-gray-50 p-0 text-left text-sm font-semibold text-gray-800 dark:border-gray-800 dark:bg-white/5 dark:text-gray-100">
                         <SupplierGroupButton
                           name={section.name}
                           count={section.items.length}
@@ -1531,12 +1627,15 @@ export default function ItemCatalogue() {
                           {displayWeight ?? <span className="text-gray-300 dark:text-gray-700">—</span>}
                         </td>
 
+                        <td className="px-4 py-3 text-xs text-gray-600 dark:text-gray-400">
+                          <CatalogueCartonSize cartons={cartonsByItemId.get(item.id)} groupId={section.id} />
+                        </td>
                         <td className="px-4 py-3 text-xs whitespace-nowrap text-gray-600 dark:text-gray-400">
                           {lastOrdered.status === 'ready' ? formatLastOrdered(lastOrdered.dates[item.id]) : lastOrdered.status === 'loading' ? 'Loading' : 'Unavailable'}
                         </td>
                         {/* Unit Price */}
                         <td className="px-4 py-3 whitespace-nowrap">
-                          <SmartPriceCell item={item} />
+                          {groupBySupplier ? <SupplierPriceCell price={supplierPrices.get(`${section.id}:${item.id}`) ?? null} /> : <SmartPriceCell item={item} />}
                         </td>
 
                         {/* RFID */}
@@ -1628,7 +1727,7 @@ export default function ItemCatalogue() {
           isOpen
           onClose={() => setEditingItem(null)}
           onSave={handleWizardSave}
-          existingItem={toItem(editingItem)}
+          existingItem={contextItems.find(item => item.id === editingItem.id) ?? toItem(editingItem)}
           items={contextItems}
           suppliers={suppliers}
           attributeOptions={attributeOptions}

@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabaseClient.ts';
+import { readAllSupplierMappings } from '../utils/supplierMappingPagination.ts';
 import { User, PORequest, Supplier, Item, Site, WorkflowStep, NotificationRule, RoleDefinition, SupplierCatalogItem, SupplierStockSnapshot, ApprovalEvent, POLineItem, DeliveryHeader, DeliveryLineItem, SupplierProductMap, ProductAvailability, AppNotification, AttributeOption, SystemAuditLog, PermissionId, FeatureFlags, MarginThresholds, SupplierContact, EmailIngestionQueueItem, LinenBudgetRecord, EomMonthlyOverride, LifecycleTriggersConfig, DEFAULT_LIFECYCLE_TRIGGERS } from '../types.ts';
 import { normalizeItemCode } from '../utils/normalization.ts';
 import { buildItemSpecsWithPriceOptions, getDefaultItemPriceOption, normalizeItemPriceOptions } from '../utils/itemPricing.ts';
@@ -283,9 +284,18 @@ export const db = {
     },
 
     getSuppliers: async (): Promise<Supplier[]> => {
-        const { data, error } = await supabase.from('suppliers').select('*');
-        if (error) throw error;
-        return data.map((s: DbSupplierRow) => {
+        const suppliers: DbSupplierRow[] = [];
+        let from = 0;
+        const batchSize = 1000;
+        while (true) {
+            const { data, error } = await supabase.from('suppliers').select('*')
+                .order('id').range(from, from + batchSize - 1);
+            if (error) throw error;
+            suppliers.push(...(data || []));
+            if (!data || data.length < batchSize) break;
+            from += batchSize;
+        }
+        return suppliers.map((s: DbSupplierRow) => {
             const supplier = {
                 id: s.id,
                 name: s.name,
@@ -410,11 +420,8 @@ export const db = {
             };
 
             const priceOptions = normalizeItemPriceOptions(mappedItem);
-            const defaultPrice = getDefaultItemPriceOption({ ...mappedItem, priceOptions }).price;
-
             return {
                 ...mappedItem,
-                unitPrice: defaultPrice,
                 priceOptions,
                 specs: {
                     ...(mappedItem.specs || {}),
@@ -536,8 +543,8 @@ export const db = {
     },
 
     getMappings: async (): Promise<SupplierProductMap[]> => {
-        const { data, error } = await supabase.from('supplier_product_map').select('*');
-        if (error) throw error;
+        const data = await readAllSupplierMappings<DbSupplierProductMapRow>((from, to) =>
+            supabase.from('supplier_product_map').select('*').order('id').range(from, to));
         return data.map((m: DbSupplierProductMapRow & { item?: { sku: string; name: string }; supplier?: { name: string } }) => ({
              id: m.id,
              supplierId: m.supplier_id,
@@ -665,6 +672,7 @@ export const db = {
             const { data, error } = await supabase
                 .from('stock_snapshots')
                 .select('*')
+                .order('id')
                 .range(from, from + batchSize - 1);
             if (error) throw error;
             if (!data || data.length === 0) break;
@@ -1640,16 +1648,14 @@ export const db = {
         if (error) throw error;
     },
 
-    updateItem: async (item: Item): Promise<void> => {
+    updateItem: async (item: Item, updatePrice = false): Promise<number> => {
         const norm = normalizeItemCode(item.sku);
         const specsWithPricing = buildItemSpecsWithPriceOptions(item);
-        const priceOptions = normalizeItemPriceOptions({ ...item, specs: specsWithPricing });
-        const defaultPrice = getDefaultItemPriceOption({ ...item, specs: specsWithPricing, priceOptions }).price;
         const res = await supabase.from('items').update({
             sku: item.sku,
             name: item.name,
             description: item.description,
-            unit_price: defaultPrice,
+            ...(updatePrice ? { unit_price: item.unitPrice } : {}),
             uom: item.uom,
             upq: item.upq,
             category: item.category,
@@ -1677,9 +1683,10 @@ export const db = {
             cog_flag: item.cogFlag,
             cog_customer: item.cogCustomer,
             specs: specsWithPricing
-        }, { count: 'exact' }).eq('id', item.id).select('id');
+        }, { count: 'exact' }).eq('id', item.id).select('id, unit_price');
 
         assertMutationAffected(res, 'Failed to update item. Permission denied or item not found.');
+        return Number(res.data![0].unit_price);
     },
 
     deleteItem: async (itemId: string): Promise<void> => {
@@ -1799,7 +1806,12 @@ export const db = {
             supabase.from('supplier_product_map').select('supplier_sku, supplier_customer_stock_code, product_id').eq('mapping_status', 'CONFIRMED').neq('supplier_id', supplierId)
         ]);
 
-        if (!snapshotsRes.data || !itemsRes.data) return { confirmed: 0, proposed: 0 };
+        for (const response of [snapshotsRes, itemsRes, existingMappingsRes, globalMappingsRes]) {
+            if (response.error) throw response.error;
+        }
+        if (!snapshotsRes.data || !itemsRes.data || !existingMappingsRes.data || !globalMappingsRes.data) {
+            throw new Error('Auto-mapping source read returned no data.');
+        }
         
         const snapshots = snapshotsRes.data;
         const items = itemsRes.data;
@@ -2219,7 +2231,8 @@ export const db = {
                     })
                     .eq('id', m.product_id);
                 
-                if (!uErr) updatedCount++;
+                if (uErr) throw uErr;
+                updatedCount++;
             }
         }
 
