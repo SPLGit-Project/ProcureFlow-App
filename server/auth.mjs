@@ -80,20 +80,90 @@ export async function handleAuthRoute(req, res, pathname, url, config) {
     res.end(JSON.stringify(body));
   };
 
+  const readJson = async () => {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > 256 * 1024) throw new Error('Payload too large');
+      chunks.push(chunk);
+    }
+    const text = Buffer.concat(chunks).toString('utf8').trim();
+    return text ? JSON.parse(text) : {};
+  };
+
+  const fetchUserPreferences = async (userId) => {
+    if (!postgrestUrl || !postgrestJwtSecret) return {};
+    try {
+      const svcJwt = mintServiceRoleJwt(postgrestJwtSecret, 30);
+      const r = await fetch(
+        `${postgrestUrl.replace(/\/$/, '')}/users?select=preferences&id=eq.${encodeURIComponent(userId)}&limit=1`,
+        { headers: { Authorization: `Bearer ${svcJwt}` }, signal: AbortSignal.timeout(4000) }
+      );
+      if (!r.ok) return {};
+      const rows = await r.json();
+      const prefs = rows?.[0]?.preferences;
+      return prefs && typeof prefs === 'object' && !Array.isArray(prefs) ? prefs : {};
+    } catch {
+      return {};
+    }
+  };
+
   if (pathname === '/api/auth/session' && req.method === 'GET') {
     const session = getSessionFromRequest(req, sessionSecret);
     if (!session) return json(401, { user: null, session: null });
+    const prefs = await fetchUserPreferences(session.userId);
+    const userMetadata = { full_name: session.name || session.email, ...prefs };
     return json(200, {
       user: {
         id: session.userId,
         email: session.email,
-        user_metadata: { full_name: session.name || session.email },
+        user_metadata: userMetadata,
       },
       session: {
         expires_at: session.exp,
-        user: { id: session.userId, email: session.email },
+        user: { id: session.userId, email: session.email, user_metadata: userMetadata },
       },
     });
+  }
+
+  if (pathname === '/api/auth/user' && (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH')) {
+    const session = getSessionFromRequest(req, sessionSecret);
+    if (!session) return json(401, { error: 'Authentication required' });
+    try {
+      const body = await readJson();
+      const updates = body?.data && typeof body.data === 'object' && !Array.isArray(body.data) ? body.data : {};
+      const existingPrefs = await fetchUserPreferences(session.userId);
+      const mergedPrefs = { ...existingPrefs, ...updates };
+      const svcJwt = mintServiceRoleJwt(postgrestJwtSecret, 30);
+      const patchRes = await fetch(
+        `${postgrestUrl.replace(/\/$/, '')}/users?id=eq.${encodeURIComponent(session.userId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${svcJwt}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify({ preferences: mergedPrefs }),
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (!patchRes.ok) {
+        const errText = await patchRes.text().catch(() => '');
+        return json(502, { error: `Failed to persist user preferences (${patchRes.status}): ${errText.slice(0, 160)}` });
+      }
+      const userMetadata = { full_name: session.name || session.email, ...mergedPrefs };
+      return json(200, {
+        user: {
+          id: session.userId,
+          email: session.email,
+          user_metadata: userMetadata,
+        },
+      });
+    } catch (err) {
+      return json(400, { error: err?.message || 'Unable to update user preferences' });
+    }
   }
 
   if (pathname === '/api/auth/logout' && (req.method === 'POST' || req.method === 'GET')) {

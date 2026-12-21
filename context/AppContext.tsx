@@ -2179,24 +2179,37 @@ export const AppProvider = ({ children }: { children?: ReactNode }) => {
       }
   };
 
-  const updateProfile = async (updates: Partial<User>) => {
+  const updateProfile = async (updates: Partial<User> & { pwaInstallPromptHidden?: boolean }) => {
       if (!currentUser) return;
       try {
+          const payload: Record<string, any> = {
+              name: updates.name,
+              avatar: updates.avatar,
+              job_title: updates.jobTitle,
+              department: updates.department,
+              approval_reason: updates.approvalReason
+          };
+          const mergedPrefs: UserPreferences | undefined = updates.pwaInstallPromptHidden !== undefined || updates.preferences
+              ? {
+                  theme,
+                  activeSiteIds,
+                  ...(currentUser.preferences || {}),
+                  ...(updates.preferences || {}),
+                  ...(updates.pwaInstallPromptHidden !== undefined ? { pwaInstallPromptHidden: updates.pwaInstallPromptHidden } : {})
+              }
+              : undefined;
+          if (mergedPrefs) payload.preferences = mergedPrefs;
+
           const { error } = await supabase
               .from('users')
-              .update({
-                  name: updates.name,
-                  avatar: updates.avatar,
-                  job_title: updates.jobTitle,
-                  department: updates.department,
-                  approval_reason: updates.approvalReason
-              })
+              .update(payload)
               .eq('id', currentUser.id);
 
           if (error) throw error;
 
-          setCurrentUser(prev => prev ? ({ ...prev, ...updates }) : null);
-          setUsers(prev => prev.map(u => u.id === currentUser.id ? { ...u, ...updates } : u));
+          const nextUpdates = mergedPrefs ? { ...updates, preferences: mergedPrefs } : updates;
+          setCurrentUser(prev => prev ? ({ ...prev, ...nextUpdates }) : null);
+          setUsers(prev => prev.map(u => u.id === currentUser.id ? { ...u, ...nextUpdates } : u));
           logAction('USER_PROFILE_UPDATED', { userId: currentUser.id, email: currentUser.email, updates: Object.keys(updates) });
       } catch (e) {
           console.error("Failed to update profile:", e);
