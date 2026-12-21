@@ -21,7 +21,7 @@ export const approvalRulesService = {
     const { data, error } = await supabase
       .from('item_approval_rules')
       .select('*')
-      .order('stage_order', { ascending: true });
+      .order('sequential_stage_order', { ascending: true });
 
     if (error) throw error;
     return data || [];

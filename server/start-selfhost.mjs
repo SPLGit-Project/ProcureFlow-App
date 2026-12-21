@@ -5,14 +5,25 @@
  * alongside the Node.js BFF (server/index.mjs) on process.env.PORT (default 8080).
  */
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { accessSync, chmodSync, constants, copyFileSync, existsSync } from 'node:fs';
 import { createSelfHostServer } from './index.mjs';
 
 const port = Number(process.env.PORT || 8080);
-const pgrstBin = process.env.POSTGREST_BIN || '/home/site/wwwroot/bin/postgrest';
+let pgrstBin = process.env.POSTGREST_BIN || '/home/site/wwwroot/bin/postgrest';
 let pgrstProc = null;
 
 if (process.env.PGRST_DB_URI && existsSync(pgrstBin)) {
+  try {
+    accessSync(pgrstBin, constants.X_OK);
+  } catch {
+    // Under Azure App Service WEBSITE_RUN_FROM_PACKAGE, /home/site/wwwroot is a read-only mount
+    // that strips execute bits. Copy PostgREST to /tmp/postgrest with 0755 before spawning.
+    const tmpBin = '/tmp/postgrest';
+    copyFileSync(pgrstBin, tmpBin);
+    chmodSync(tmpBin, 0o755);
+    pgrstBin = tmpBin;
+    console.log(`[start-selfhost] Copied PostgREST binary to ${tmpBin} (0755)`);
+  }
   pgrstProc = spawn(pgrstBin, [], {
     stdio: 'inherit',
     env: {

@@ -59,4 +59,28 @@ BEGIN
   IF to_regprocedure('public.stamp_po_escalation_route_activation_v1()') IS NOT NULL THEN
     REVOKE ALL ON FUNCTION public.stamp_po_escalation_route_activation_v1() FROM PUBLIC, procureflow_anon, procureflow_authenticated;
   END IF;
+
+  -- Mirror Supabase private schema grants for public RPC wrappers (Supplier Stock, Concur linking, SOH)
+  IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'private') THEN
+    REVOKE ALL ON SCHEMA private FROM PUBLIC, procureflow_anon;
+    REVOKE ALL ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC, procureflow_anon, procureflow_authenticated;
+    GRANT USAGE ON SCHEMA private TO procureflow_authenticated, procureflow_service_role;
+    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA private TO procureflow_service_role;
+
+    IF to_regprocedure('private.get_supplier_stock_allocations()') IS NOT NULL THEN
+      GRANT EXECUTE ON FUNCTION private.get_supplier_stock_allocations() TO procureflow_authenticated;
+    END IF;
+    IF to_regprocedure('private.link_concur_po_number(uuid, text)') IS NOT NULL THEN
+      GRANT EXECUTE ON FUNCTION private.link_concur_po_number(uuid, text) TO procureflow_authenticated;
+    END IF;
+    IF to_regprocedure('private.link_concur_request_number(uuid, text)') IS NOT NULL THEN
+      GRANT EXECUTE ON FUNCTION private.link_concur_request_number(uuid, text) TO procureflow_authenticated;
+    END IF;
+    IF to_regprocedure('private.re_reserve_po_stock(uuid, text)') IS NOT NULL THEN
+      GRANT EXECUTE ON FUNCTION private.re_reserve_po_stock(uuid, text) TO procureflow_authenticated;
+    END IF;
+    IF to_regprocedure('private.replace_stock_snapshot(uuid, text, jsonb, boolean)') IS NOT NULL THEN
+      GRANT EXECUTE ON FUNCTION private.replace_stock_snapshot(uuid, text, jsonb, boolean) TO procureflow_authenticated;
+    END IF;
+  END IF;
 END $$;

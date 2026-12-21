@@ -120,8 +120,20 @@ export function createSelfHostClient() {
         getPublicUrl(path: string) {
           return { data: { publicUrl: urlFor(path) } };
         },
-        async createSignedUrl(path: string) {
-          return { data: { signedUrl: urlFor(path) }, error: null };
+        async createSignedUrl(path: string, _expiresIn?: number, options?: { download?: boolean | string }) {
+          const suffix = options?.download ? '?download=1' : '';
+          return { data: { signedUrl: `${urlFor(path)}${suffix}` }, error: null };
+        },
+        async createSignedUrls(paths: string[], _expiresIn?: number, options?: { download?: boolean | string }) {
+          const suffix = options?.download ? '?download=1' : '';
+          return {
+            data: paths.map((path) => ({
+              path,
+              signedUrl: `${urlFor(path)}${suffix}`,
+              error: null,
+            })),
+            error: null,
+          };
         },
       };
     },

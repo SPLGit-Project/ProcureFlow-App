@@ -5,26 +5,62 @@ export async function handleDirectorySuggest(req, res, session, config) {
   if (!requireSessionOrService(req, res, session, config)) return;
   try {
     const { query } = await readJsonBody(req);
-    if (!query || String(query).length < 2) return sendJson(res, 200, []);
-    const token = await getGraphToken(config);
-    const escaped = String(query).replace(/"/g, '\\"');
-    const url = `https://graph.microsoft.com/v1.0/users?$search="displayName:${escaped}" OR "mail:${escaped}"&$select=id,displayName,mail,userPrincipalName,jobTitle,department,officeLocation&$top=10`;
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}`, ConsistencyLevel: 'eventual' },
-    });
-    if (!resp.ok) throw new Error(`Graph search failed (${resp.status})`);
-    const { value = [] } = await resp.json();
-    return sendJson(
-      res,
-      200,
-      value.map((u) => ({
-        id: u.id,
-        name: u.displayName,
-        email: u.mail || u.userPrincipalName,
-        jobTitle: u.jobTitle,
-        department: u.department || u.officeLocation,
-      }))
-    );
+    const trimmed = String(query || '').trim();
+    if (trimmed.length < 2) return sendJson(res, 200, []);
+
+    // Primary fast path: query synced public.directory_users table on DB01 (1,006+ SPL Entra users)
+    const cleanPattern = trimmed.toLowerCase().replace(/[*%,()]/g, ' ').trim();
+    if (cleanPattern) {
+      try {
+        const dbRows = await pgrstService(
+          config,
+          `directory_users?select=entra_oid,display_name,email,upn,job_title,department&search_text=ilike.*${encodeURIComponent(cleanPattern)}*&order=display_name.asc&limit=10`
+        );
+        if (Array.isArray(dbRows) && dbRows.length > 0) {
+          return sendJson(
+            res,
+            200,
+            dbRows.map((u) => ({
+              id: u.entra_oid,
+              name: u.display_name,
+              email: u.email || u.upn,
+              jobTitle: u.job_title,
+              department: u.department,
+            }))
+          );
+        }
+      } catch {
+        // Fall through to live Graph lookup if local directory_users query fails
+      }
+    }
+
+    // Secondary fallback: live Microsoft Graph lookup (if app has User.Read.All)
+    try {
+      const token = await getGraphToken(config);
+      const escaped = trimmed.replace(/"/g, '\\"');
+      const url = `https://graph.microsoft.com/v1.0/users?$search="displayName:${escaped}" OR "mail:${escaped}"&$select=id,displayName,mail,userPrincipalName,jobTitle,department,officeLocation&$top=10`;
+      const resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}`, ConsistencyLevel: 'eventual' },
+      });
+      if (resp.ok) {
+        const { value = [] } = await resp.json();
+        return sendJson(
+          res,
+          200,
+          value.map((u) => ({
+            id: u.id,
+            name: u.displayName,
+            email: u.mail || u.userPrincipalName,
+            jobTitle: u.jobTitle,
+            department: u.department || u.officeLocation,
+          }))
+        );
+      }
+    } catch {
+      // Return empty results rather than 400 when Graph User.Read.All is not granted
+    }
+
+    return sendJson(res, 200, []);
   } catch (err) {
     return sendJson(res, 400, { error: err.message });
   }

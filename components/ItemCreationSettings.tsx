@@ -322,14 +322,20 @@ function SkuCodeMapsSection() {
         try {
             const { data, error } = await supabase
                 .from('attribute_options')
-                .select('id, option_type, option_value, display_label, is_active')
-                .in('option_type', ['CATEGORY_CODE', 'PRODUCT_TYPE_CODE'])
-                .order('option_type')
-                .order('option_value');
+                .select('id, type, value, active_flag')
+                .in('type', ['CATEGORY_CODE', 'PRODUCT_TYPE_CODE'])
+                .order('type')
+                .order('value');
             if (error) throw error;
-            setCodes((data ?? []) as SkuCodeMap[]);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
+            setCodes((data ?? []).map((row: any) => ({
+                id: row.id,
+                option_type: row.type,
+                option_value: row.value,
+                display_label: row.value,
+                is_active: row.active_flag ?? true,
+            })) as SkuCodeMap[]);
+        } catch (err: any) {
+            setError(err instanceof Error ? err.message : (err?.message || String(err)));
         } finally {
             setIsLoading(false);
         }
@@ -340,23 +346,27 @@ function SkuCodeMapsSection() {
     const handleAdd = async () => {
         if (!draft.option_value || !draft.display_label) return;
         try {
-            const { error } = await supabase.from('attribute_options').insert([{ ...draft, is_active: true }]);
+            const { error } = await supabase.from('attribute_options').insert([{
+                type: draft.option_type,
+                value: draft.option_value,
+                active_flag: true,
+            }]);
             if (error) throw error;
             setAdding(false);
             setDraft({ option_type: 'CATEGORY_CODE', option_value: '', display_label: '' });
             await load();
-        } catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
+        } catch (err: any) {
+            setError(err instanceof Error ? err.message : (err?.message || String(err)));
         }
     };
 
     const handleToggle = async (id: string, current: boolean) => {
         try {
-            const { error } = await supabase.from('attribute_options').update({ is_active: !current }).eq('id', id);
+            const { error } = await supabase.from('attribute_options').update({ active_flag: !current }).eq('id', id);
             if (error) throw error;
             await load();
-        } catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
+        } catch (err: any) {
+            setError(err instanceof Error ? err.message : (err?.message || String(err)));
         }
     };
 

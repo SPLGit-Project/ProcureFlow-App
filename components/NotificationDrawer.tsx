@@ -1,4 +1,4 @@
-﻿import React, { useState, useMemo } from 'react';
+﻿import React, { useState, useMemo, useEffect } from 'react';
 import { 
     X, Bell, CheckCircle2, AlertTriangle, AlertCircle, 
     Info, Clock, ExternalLink, Trash2, Check, Sliders,
@@ -38,6 +38,15 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
             return true;
         });
     }, [notifications, selectedTab]);
+
+    useEffect(() => {
+        if (!isOpen) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') onClose();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [isOpen, onClose]);
 
     if (!isOpen) return null;
 
