@@ -1,4 +1,4 @@
-import { supabase } from '../lib/supabaseClient';
+import { backendMode, supabase } from '../lib/supabaseClient';
 import { EnhancedAppNotification } from '../types';
 
 /**
@@ -85,20 +85,68 @@ export type NotificationChangeCallback = (notification: EnhancedAppNotification)
  */
 class RealtimeNotificationManager {
     private channel: ReturnType<typeof supabase.channel> | null = null;
+    private eventSource: EventSource | null = null;
+    private visibilityHandler: (() => void) | null = null;
     private callbacks: Set<NotificationChangeCallback> = new Set();
     private activeUserId: string | null = null;
+
+    private dispatchNotification(notif: EnhancedAppNotification) {
+        const severity = notif.severity;
+        if (severity === 'CRITICAL') {
+            playNotificationChime('alert');
+        } else if (severity === 'SUCCESS') {
+            playNotificationChime('success');
+        } else {
+            playNotificationChime('subtle');
+        }
+        this.callbacks.forEach(cb => cb(notif));
+    }
+
+    private connectSse() {
+        if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+        if (this.eventSource) {
+            this.eventSource.close();
+            this.eventSource = null;
+        }
+        const es = new EventSource('/api/realtime/notifications', { withCredentials: true });
+        es.addEventListener('notification', (evt: MessageEvent) => {
+            try {
+                const payload = JSON.parse(evt.data) as EnhancedAppNotification;
+                this.dispatchNotification(payload);
+            } catch {
+                // ignore malformed SSE frame
+            }
+        });
+        this.eventSource = es;
+    }
 
     public subscribe(userId: string, onNewNotification?: NotificationChangeCallback) {
         if (onNewNotification) {
             this.callbacks.add(onNewNotification);
         }
 
-        if (this.channel && this.activeUserId === userId) {
+        if ((this.channel || this.eventSource) && this.activeUserId === userId) {
             return;
         }
 
         this.unsubscribe();
         this.activeUserId = userId;
+
+        if (backendMode === 'selfhost') {
+            this.connectSse();
+            if (typeof document !== 'undefined') {
+                this.visibilityHandler = () => {
+                    if (document.hidden) {
+                        this.eventSource?.close();
+                        this.eventSource = null;
+                    } else if (this.activeUserId) {
+                        this.connectSse();
+                    }
+                };
+                document.addEventListener('visibilitychange', this.visibilityHandler);
+            }
+            return;
+        }
 
         this.channel = supabase
             .channel(`user-notifications-${userId}`)
@@ -111,18 +159,7 @@ class RealtimeNotificationManager {
                     filter: `user_id=eq.${userId}`,
                 },
                 (payload) => {
-                    const notif = payload.new as EnhancedAppNotification;
-                    // Play sound if not in silent mode
-                    const severity = notif.severity;
-                    if (severity === 'CRITICAL') {
-                        playNotificationChime('alert');
-                    } else if (severity === 'SUCCESS') {
-                        playNotificationChime('success');
-                    } else {
-                        playNotificationChime('subtle');
-                    }
-
-                    this.callbacks.forEach(cb => cb(notif));
+                    this.dispatchNotification(payload.new as EnhancedAppNotification);
                 }
             )
             .subscribe();
@@ -134,24 +171,23 @@ class RealtimeNotificationManager {
     }
 
     public emitLocalNotification(notif: EnhancedAppNotification) {
-        const severity = notif.severity;
-        if (severity === 'CRITICAL') {
-            playNotificationChime('alert');
-        } else if (severity === 'SUCCESS') {
-            playNotificationChime('success');
-        } else {
-            playNotificationChime('subtle');
-        }
-
-        this.callbacks.forEach(cb => cb(notif));
+        this.dispatchNotification(notif);
     }
 
     public unsubscribe() {
         if (this.channel) {
             supabase.removeChannel(this.channel);
             this.channel = null;
-            this.activeUserId = null;
         }
+        if (this.eventSource) {
+            this.eventSource.close();
+            this.eventSource = null;
+        }
+        if (this.visibilityHandler && typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', this.visibilityHandler);
+            this.visibilityHandler = null;
+        }
+        this.activeUserId = null;
     }
 }
 

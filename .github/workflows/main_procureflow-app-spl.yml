@@ -36,11 +36,19 @@ jobs:
         run: |
           npm install
           npm run build --if-present
+          npm run test:migration
           npm run test:startup
           npm run test:stock
         env:
+          VITE_BACKEND_MODE: ${{ vars.VITE_BACKEND_MODE || 'supabase' }}
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+
+      - name: Bundle PostgREST v12 Linux binary for self-host cutover
+        run: |
+          mkdir -p bin
+          curl -fsSL "https://github.com/PostgREST/postgrest/releases/download/v12.2.3/postgrest-v12.2.3-linux-static-x64.tar.xz" | tar -xJ -C bin
+          chmod +x bin/postgrest
 
       # E2E tests require a running dev server with real Supabase data and are
       # intended to be run locally before pushing. They are excluded from this
@@ -77,5 +85,5 @@ jobs:
           slot-name: "Production"
           package: .
           publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_AFE29836B17248AFA2CB1F1DF92D1964 }}
-          # App Service startup is `node /home/site/wwwroot/scripts/serve-production.mjs`.
-          # startup-command cannot be set by this action with publish-profile auth.
+          # App Service startup is `node /home/site/wwwroot/scripts/serve-production.mjs`
+          # (switches to `node /home/site/wwwroot/server/start-selfhost.mjs` at DB01 cutover).
