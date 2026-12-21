@@ -85,16 +85,28 @@ async function handleAzureBlobStorage(req, res, bucket, objectPath, storageAccou
   const baseHeaders = { Authorization: `Bearer ${token}`, 'x-ms-version': '2023-11-03' };
 
   if (req.method === 'GET') {
-    const upstream = await fetch(blobUrl, { headers: baseHeaders });
+    const reqUrl = new URL(req.url || '/', 'http://localhost');
+    const forceDownload = reqUrl.searchParams.get('download') === '1' || reqUrl.searchParams.get('download') === 'true';
+    const rangeHeader = req.headers.range;
+    const getHeaders = rangeHeader ? { ...baseHeaders, Range: rangeHeader } : baseHeaders;
+    const upstream = await fetch(blobUrl, { headers: getHeaders });
     if (upstream.status === 404) return send(404, { error: 'Object not found' });
-    if (!upstream.ok) return send(502, { error: `Blob GET failed (${upstream.status})` });
+    if (!upstream.ok && upstream.status !== 206) return send(502, { error: `Blob GET failed (${upstream.status})` });
     const data = Buffer.from(await upstream.arrayBuffer());
-    res.writeHead(200, {
+    const outHeaders = {
       'Content-Type': upstream.headers.get('content-type') || MIME[extname(objectPath).toLowerCase()] || 'application/octet-stream',
       'Content-Length': data.length,
+      'Accept-Ranges': 'bytes',
       'Cache-Control': 'private, max-age=300',
       'X-Content-Type-Options': 'nosniff',
-    });
+    };
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) outHeaders['Content-Range'] = contentRange;
+    if (forceDownload) {
+      const fileName = objectPath.split('/').pop()?.replace(/["\\]/g, '_') || 'download';
+      outHeaders['Content-Disposition'] = `attachment; filename="${fileName}"`;
+    }
+    res.writeHead(upstream.status === 206 ? 206 : 200, outHeaders);
     res.end(data);
     return;
   }

@@ -98,7 +98,12 @@ function getProposedMdCode(item: ItemRow): string {
 }
 
 function getDisplayWeight(item: ItemRow): string | null {
-  if (item.item_weight != null) return `${item.item_weight} g/m²`;
+  if (item.item_weight != null) {
+    const rounded = typeof item.item_weight === 'number'
+      ? Number(item.item_weight.toFixed(2))
+      : item.item_weight;
+    return `${rounded} g/m²`;
+  }
   const gsm = item.specs?.gsm;
   if (gsm != null) return `${gsm} gsm`;
   return null;

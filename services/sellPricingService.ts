@@ -149,11 +149,20 @@ export async function getCurrentPricesTable(filters?: {
 
   if (filters?.category) query = query.eq('category', filters.category);
   if (filters?.priceType) query = query.eq('price_type', filters.priceType);
-  if (filters?.searchSku) query = query.or(`sku.ilike.%${filters.searchSku}%,item_name.ilike.%${filters.searchSku}%`);
+  if (filters?.searchSku) query = query.or(`sku.ilike.%${filters.searchSku}%,name.ilike.%${filters.searchSku}%`);
 
-  const { data, error } = await query.order('item_name');
+  const { data, error } = await query.order('name');
   if (error) throw new Error(error.message);
-  return (data ?? []) as any[];
+  return (data ?? []).map((row: any) => ({
+    ...row,
+    item_id: row.item_id ?? row.id,
+    item_name: row.item_name ?? row.name ?? '',
+    price_type: row.price_type ?? 'STANDARD',
+    sell_price_ex_gst: Number(row.sell_price_ex_gst ?? row.resolved_unit_price ?? row.unit_price ?? 0),
+    margin_percent: Number(row.margin_percent ?? row.standard_margin_percent ?? 0),
+    effective_from: row.effective_from ?? row.sell_effective_from ?? row.updated_at ?? row.created_at ?? new Date().toISOString(),
+    effective_to: row.effective_to ?? row.sell_effective_to ?? null,
+  })) as any[];
 }
 
 export async function getDistinctCategories(): Promise<string[]> {

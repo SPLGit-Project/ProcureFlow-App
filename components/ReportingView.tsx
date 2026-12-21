@@ -2489,14 +2489,14 @@ const EmptyState = () => (
 
 const MetricCard = ({ label, value, sub, icon: Icon, color }: { label: string; value: string; sub: string; icon: ComponentType<{ size?: number; className?: string }>; color: string }) => (
     <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-[#15171e] p-4 min-w-0">
-        <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
+        <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
                 <p className="text-[10px] font-bold uppercase text-tertiary dark:text-gray-500 tracking-wide">{label}</p>
-                <p className="mt-1 text-xl font-bold text-gray-900 dark:text-white truncate">{value}</p>
+                <p className="mt-1 text-base xl:text-lg font-bold text-gray-900 dark:text-white tabular-nums whitespace-nowrap" title={value}>{value}</p>
                 <p className="mt-1 text-xs text-secondary dark:text-gray-400">{sub}</p>
             </div>
-            <div className={`w-9 h-9 rounded-lg flex items-center justify-center ${color}`}>
-                <Icon size={18} className="text-white" />
+            <div className={`w-8 h-8 shrink-0 rounded-lg flex items-center justify-center ${color}`}>
+                <Icon size={16} className="text-white" />
             </div>
         </div>
     </div>

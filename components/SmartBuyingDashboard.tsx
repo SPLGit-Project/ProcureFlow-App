@@ -192,9 +192,15 @@ export default function SmartBuyingDashboard() {
                 purchasePrice:      row.pricing?.[0]?.purchase_price || 0,
                 weightKg:           row.metrics?.[0]?.weight_kg || 0,
             })));
-        } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            setLoadError(`Data load failed: ${msg}`);
+        } catch (err: any) {
+            const code = String(err?.code || '');
+            const rawMsg = err instanceof Error ? err.message : (err?.message || String(err));
+            if (code === '42P01' || code === 'PGRST205' || /short_supply_facts|does not exist|schema cache/i.test(rawMsg)) {
+                setItems([]);
+                setLoadError(null);
+            } else {
+                setLoadError(`Data load failed: ${rawMsg}`);
+            }
         } finally {
             setIsLoading(false);
         }

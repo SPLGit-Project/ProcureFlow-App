@@ -472,54 +472,8 @@ const Settings = () => {
       }
   ]);
 
-  // Load workflow configurations from database
-  useEffect(() => {
-      const loadWorkflowConfigs = async () => {
-          try {
-              const { data, error } = await supabase
-                  .from('workflow_configurations')
-                  .select('*');
-              
-              if (error) throw error;
-              
-              if(data && data.length > 0) {
-                  setWorkflowConfigs(data.map((wf: {
-                      id: string;
-                      workflow_type: WorkflowType;
-                      is_enabled: boolean;
-                      email_enabled: boolean;
-                      email_subject: string;
-                      email_body: string;
-                      inapp_enabled: boolean;
-                      inapp_title: string;
-                      inapp_message: string;
-                      recipient_type: 'ROLE' | 'USER' | 'REQUESTER' | 'CUSTOM';
-                      recipient_id: string;
-                      escalation_hours: number;
-                  }) => ({
-                      id: wf.id,
-                      workflowType: wf.workflow_type,
-                      isEnabled: wf.is_enabled,
-                      emailEnabled: wf.email_enabled,
-                      emailSubject: wf.email_subject,
-                      emailBody: wf.email_body,
-                      inappEnabled: wf.inapp_enabled,
-                      inappTitle: wf.inapp_title,
-                      inappMessage: wf.inapp_message,
-                      recipientType: wf.recipient_type,
-                      recipientId: wf.recipient_id,
-                      escalationHours: wf.escalation_hours
-                  })));
-              }
-          } catch (err) {
-              console.error('Error loading workflow configurations:', err);
-          }
-      };
-
-      if (activeTab === 'WORKFLOW') {
-          loadWorkflowConfigs();
-      }
-  }, [activeTab]);
+  // Workflow & Notification settings are now persisted in site_approval_workflows and notification_templates
+  // (legacy workflow_configurations table has been retired; keep built-in default workflowConfigs state).
 
   const handleSaveWorkflows = async (workflows: any[]) => {
       try {
