@@ -71,8 +71,22 @@ export function createSelfHostClient() {
     async setSession() {
       return { data: { session: null, user: null }, error: null };
     },
-    async updateUser() {
-      return { data: { user: null }, error: null };
+    async updateUser(attributes?: { data?: Record<string, any> }) {
+      try {
+        const res = await fetch(`${origin}/api/auth/user`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ data: attributes?.data || {} }),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { data: { user: null }, error: new Error(payload?.error || `HTTP ${res.status}`) };
+        }
+        return { data: { user: payload.user || null }, error: null };
+      } catch (error) {
+        return { data: { user: null }, error };
+      }
     },
   };
 

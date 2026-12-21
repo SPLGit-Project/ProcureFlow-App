@@ -277,7 +277,7 @@ class NotificationEngineService {
             .from('user_notification_preferences')
             .select('*')
             .eq('user_id', userId)
-            .single();
+            .maybeSingle();
 
         if (error || !data) return null;
         return data as UserNotificationPreferences;
